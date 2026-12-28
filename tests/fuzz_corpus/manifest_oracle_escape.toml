@@ -1,0 +1,12 @@
+schema_version=1
+component="a.b"
+intent_id="X-1"
+risk_class="high"
+allowed_effects=[]
+forbidden_effects=[]
+oracle="../secret.omx"
+[[properties]]
+id="P-1"
+kind="invariant"
+description="d"
+required_evidence=["proof"]

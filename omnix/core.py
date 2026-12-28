@@ -2,8 +2,16 @@
 from dataclasses import dataclass
 import json
 import re
+from .g1 import Diagnostic, Limits, OmnixG1Error, check_source_limits, effect_summary
 
-class OmnixError(Exception): pass
+class OmnixError(Exception):
+    """Every compiler/runtime error carries a stable diagnostic (AGENT-01/03)."""
+    def __init__(self, message, diagnostic=None, code="OMX-COMP-001", line=1, column=1):
+        if diagnostic is None:
+            diagnostic = Diagnostic(code, message, "error", line, column, 0)
+        super().__init__(f"{diagnostic.code}: {message}")
+        self.diagnostic = diagnostic
+        self.message = message
 
 @dataclass(frozen=True)
 class Token:
@@ -12,8 +20,9 @@ class Token:
     line: int
     col: int
 
-    def fail(self, message):
-        raise OmnixError(f"{self.line}:{self.col}: {message}")
+    def fail(self, message, code="OMX-COMP-001"):
+        raise OmnixError(f"{self.line}:{self.col}: {message}", code=code,
+                         line=self.line, column=self.col)
 
 PATTERN = re.compile(r'(?P<space>\s+)|(?P<comment>//[^\n]*)|(?P<string>"(?:[^"\\\n\r]|\\.)*")|(?P<int>[0-9]+)|(?P<id>[A-Za-z_][A-Za-z_0-9]*)|(?P<op>->|==|!=|<=|>=|&&|\|\||[{}():;,=+*/%<>!\-])')
 KEYWORDS = set("fn let var if else while return true false".split())
@@ -26,7 +35,7 @@ def lex(source):
     while pos < len(source):
         m = PATTERN.match(source, pos)
         if not m:
-            raise OmnixError(f"{line}:{col}: unexpected character {source[pos]!r}")
+            raise OmnixError(f"{line}:{col}: unexpected character {source[pos]!r}", code="OMX-LEX-001", line=line, column=col)
         kind, value = m.lastgroup, m.group()
         if kind not in ("space", "comment"):
             out.append(Token(value if kind == "op" or value in KEYWORDS else kind, value, line, col))
@@ -48,7 +57,11 @@ def node(t, kind, *args): return Node(t, kind, args)
 
 class Parser:
     PRECEDENCE = {"||":1,"&&":2,"==":3,"!=":3,"<":4,">":4,"<=":4,">=":4,"+":5,"-":5,"*":6,"/":6,"%":6}
-    def __init__(self, source): self.tokens, self.i = lex(source), 0
+    def __init__(self, source, limits=None):
+        self.tokens, self.i = lex(source), 0
+        self.limits = limits or Limits()
+        self.expr_depth = 0
+        self.block_depth = 0
     def peek(self): return self.tokens[self.i]
     def take(self):
         t = self.peek()
@@ -62,7 +75,7 @@ class Parser:
         return t
     def typ(self):
         t = self.need("id")
-        if t.value not in TYPES: t.fail(f"unknown type {t.value}")
+        if t.value not in TYPES: t.fail(f"unknown type {t.value}", code="OMX-TYPE-001")
         return t.value
     def program(self):
         funcs = []
@@ -80,6 +93,14 @@ class Parser:
             funcs.append(node(t, "fn", name, tuple(params), result, self.block()))
         return funcs
     def block(self):
+        self.block_depth += 1
+        if self.block_depth > self.limits.max_ast_depth:
+            self.peek().fail("block nesting depth exceeds limit", code="OMX-LIMIT-006")
+        try:
+            return self._block()
+        finally:
+            self.block_depth -= 1
+    def _block(self):
         self.need("{")
         out = []
         while self.peek().kind != "}":
@@ -108,6 +129,14 @@ class Parser:
             return node(t,"assign",t,expr)
         expr = self.expr(); self.need(";"); return node(t,"expr",expr)
     def expr(self, minimum=1):
+        self.expr_depth += 1
+        if self.expr_depth > self.limits.max_expr_depth:
+            self.peek().fail("expression depth exceeds limit", code="OMX-LIMIT-006")
+        try:
+            return self._expr(minimum)
+        finally:
+            self.expr_depth -= 1
+    def _expr(self, minimum=1):
         t = self.take()
         if t.kind in ("!","-"):
             # Special-case the minimum signed integer literal.
@@ -117,13 +146,13 @@ class Parser:
         elif t.kind == "(":
             left = self.expr(); self.need(")")
         elif t.kind == "int":
-            if len(t.value) > 19: t.fail("integer out of range")
+            if len(t.value) > 19: t.fail("integer out of range", code="OMX-TYPE-002")
             val = int(t.value)
-            if val > MAX: t.fail("integer out of range")
+            if val > MAX: t.fail("integer out of range", code="OMX-TYPE-002")
             left = node(t,"literal",val,"Int")
         elif t.kind == "string":
             try: val = json.loads(t.value); val.encode("utf-8")
-            except (ValueError, UnicodeError): t.fail("invalid string escape or Unicode scalar")
+            except (ValueError, UnicodeError): t.fail("invalid string escape or Unicode scalar", code="OMX-LEX-002")
             left = node(t,"literal",val,"String")
         elif t.kind in ("true","false"): left = node(t,"literal",t.kind=="true","Bool")
         elif t.kind == "id":
@@ -144,18 +173,18 @@ class Parser:
 def lookup(scopes, name, t):
     for scope in reversed(scopes):
         if name in scope: return scope
-    t.fail(f"undefined variable {name}")
+    t.fail(f"undefined variable {name}", code="OMX-RESOLVE-001")
 
 class Checker:
     def __init__(self, funcs):
         self.funcs = {}
         for f in funcs:
             name, params, result, _ = f.args
-            if name.value in self.funcs or name.value == "print": name.fail("duplicate or reserved function")
+            if name.value in self.funcs or name.value == "print": name.fail("duplicate or reserved function", code="OMX-RESOLVE-002")
             self.funcs[name.value] = f
-        if "main" not in self.funcs: raise OmnixError("missing fn main()")
+        if "main" not in self.funcs: raise OmnixError("missing fn main()", code="OMX-RESOLVE-003")
         _, params, result, _ = self.funcs["main"].args
-        if params or result != "Unit": raise OmnixError("main must have signature fn main() -> Unit")
+        if params or result != "Unit": raise OmnixError("main must have signature fn main() -> Unit", code="OMX-TYPE-003")
     def check(self):
         for f in self.funcs.values():
             _, params, result, body = f.args
@@ -227,20 +256,21 @@ class Returned(Exception):
     def __init__(self,value): self.value=value
 
 def checked(v,t):
-    if not MIN <= v <= MAX: t.fail("integer overflow")
+    if not MIN <= v <= MAX: t.fail("integer overflow", code="OMX-RUNTIME-001")
     return v
 
 class Runtime:
-    def __init__(self, funcs, emit=print, steps=1_000_000):
-        self.funcs=funcs; self.emit=emit; self.steps=steps; self.depth=0
+    def __init__(self, funcs, emit=print, steps=1_000_000, limits=None):
+        if isinstance(steps,bool) or not isinstance(steps,int) or steps<=0: raise OmnixError('steps must be a positive integer', code='OMX-LIMIT-000')
+        self.funcs=funcs; self.emit=emit; self.steps=steps; self.depth=0; self.limits=limits or Limits()
     def tick(self,t):
         self.steps-=1
-        if self.steps<0: t.fail("execution step limit exceeded")
+        if self.steps<0: t.fail("execution step limit exceeded", code="OMX-LIMIT-007")
     def call(self,name,args,t):
         if name=="print":
             v=args[0]; self.emit(str(v).lower() if isinstance(v,bool) else str(v)); return None
         f=self.funcs[name]; _,params,_,body=f.args
-        if self.depth>=64: t.fail("call depth limit exceeded")
+        if self.depth>=64: t.fail("call depth limit exceeded", code="OMX-LIMIT-007")
         self.depth+=1
         try:
             self.block(body,[{p[0].value:v for p,v in zip(params,args)}],False)
@@ -269,17 +299,61 @@ class Runtime:
         if op=="||": return l or self.expr(y,scopes)
         r=self.expr(y,scopes)
         if op in ("/","%"):
-            if r==0: t.fail("division by zero")
+            if r==0: t.fail("division by zero", code="OMX-RUNTIME-002")
             q=checked((abs(l)//abs(r))*(-1 if (l<0)!=(r<0) else 1),t)
             return q if op=="/" else l-q*r
-        if op=="+": return l+r if isinstance(l,str) else checked(l+r,t)
+        if op=="+":
+            if isinstance(l,str):
+                if len(l)+len(r) > self.limits.max_string_bytes: t.fail("string size limit exceeded", code="OMX-LIMIT-003")
+                return l+r
+            return checked(l+r,t)
         if op=="-": return checked(l-r,t)
         if op=="*": return checked(l*r,t)
         return {"==":lambda:l==r,"!=":lambda:l!=r,"<":lambda:l<r,">":lambda:l>r,"<=":lambda:l<=r,">=":lambda:l>=r}[op]()
 
-def compile_source(source):
-    checker=Checker(Parser(source).program()); checker.check(); return checker.funcs
+def _check_ast_depth(funcs, limits):
+    """Iterative AST depth check (long binary chains build deep left trees
+    without parser recursion; checker/runtime must never RecursionError)."""
+    for f in funcs.values() if isinstance(funcs, dict) else funcs:
+        stack = [(f, 1)]
+        while stack:
+            node_, depth = stack.pop()
+            if depth > limits.max_ast_depth:
+                node_.token.fail("AST depth exceeds limit", code="OMX-LIMIT-006")
+            for arg in node_.args:
+                if isinstance(arg, Node):
+                    stack.append((arg, depth + 1))
+                elif isinstance(arg, tuple):
+                    stack.extend((x, depth + 1) for x in arg if isinstance(x, Node))
 
-def run(source, emit=print, steps=1_000_000):
-    funcs=compile_source(source)
-    Runtime(funcs,emit,steps).call("main",[],funcs["main"].token)
+def compile_source(source, limits=None):
+    """Check source under SEC-02/COMP-12 limits, then parse+check.
+
+    Accepts str or UTF-8 bytes; invalid UTF-8/NUL/surrogates and limit
+    breaches raise OmnixError carrying a stable-code diagnostic.
+    """
+    try:
+        stats = check_source_limits(source, limits or Limits())
+    except OmnixG1Error as e:
+        raise OmnixError(str(e), diagnostic=e.diagnostic) from e
+    if isinstance(source, (bytes, bytearray)):
+        source = bytes(source).decode("utf-8")
+    lim = limits or Limits()
+    try:
+        funcs = Parser(source, lim).program()
+        _check_ast_depth(funcs, lim)
+        checker=Checker(funcs); checker.check()
+    except RecursionError:
+        raise OmnixError("recursion depth exceeded during compilation",
+                         code="OMX-LIMIT-006")
+    checker.stats = stats
+    checker.effects = effect_summary(source)
+    return checker.funcs
+
+def run(source, emit=print, steps=1_000_000, limits=None):
+    funcs=compile_source(source, limits=limits)
+    try:
+        Runtime(funcs,emit,steps,limits=limits).call("main",[],funcs["main"].token)
+    except RecursionError:
+        raise OmnixError("recursion depth exceeded during execution",
+                         code="OMX-LIMIT-007")
