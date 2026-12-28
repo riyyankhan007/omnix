@@ -256,7 +256,7 @@ impl<'a> Interpreter<'a> {
             }
             "range" => {
                 let (x, y) = (as_int(&a[0], span)?, as_int(&a[1], span)?);
-                if y > x && y - x > 10_000_000 {
+                if y > x && (y as i128 - x as i128) > 10_000_000 {
                     return Err(err("OMX-LIMIT-003", "range too large", span));
                 }
                 Value::ListInt(Rc::new(RefCell::new((x..y).collect())))

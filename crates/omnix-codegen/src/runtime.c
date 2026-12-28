@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <errno.h>
 #ifdef _WIN32
 #include <io.h>
 #include <fcntl.h>
@@ -83,7 +84,7 @@ static uint64_t f64_bits(double d){uint64_t b;memcpy(&b,&d,8);return b;}
 static void print_value(uint64_t v,uint64_t kind);
 static void print_string_raw(const omnix_string *s){ if(s->len)fwrite(s->bytes,1,(size_t)s->len,stdout); }
 static void print_value(uint64_t v,uint64_t kind){
-    char buf[64];
+    char buf[512];
     switch(kind){
         case K_INT: printf("%lld",(long long)(int64_t)v); break;
         case K_UINT: printf("%llu",(unsigned long long)v); break;
@@ -237,8 +238,9 @@ B(contains_string)(uint64_t lv,uint64_t v,int64_t line,int64_t col){(void)line;(
     for(uint64_t i=0;i<l->len;i++)if(omnix_string_eq((omnix_string*)(uintptr_t)l->elems[i],(omnix_string*)(uintptr_t)v))return 1;return 0;}
 B(range)(uint64_t a,uint64_t b,int64_t line,int64_t col){
     int64_t x=(int64_t)a,y=(int64_t)b;
-    if(y>x&&y-x>10000000)omnix_trap(3,line,col);
-    uint64_t lv=list_new(y>x?(uint64_t)(y-x):8,line,col);
+    uint64_t span=y>x?(uint64_t)y-(uint64_t)x:0; /* unsigned: no signed-overflow UB */
+    if(span>10000000)omnix_trap(3,line,col);
+    uint64_t lv=list_new(span?span:8,line,col);
     omnix_list*l=L(lv);
     for(int64_t i=x;i<y;i++)l->elems[l->len++]=(uint64_t)i;
     return lv;
@@ -395,10 +397,22 @@ static uint64_t str_case(uint64_t sv,int upper,int64_t line,int64_t col){
 }
 B(str_upper)(uint64_t s,int64_t line,int64_t col){return str_case(s,1,line,col);}
 B(str_lower)(uint64_t s,int64_t line,int64_t col){return str_case(s,0,line,col);}
+static int is_unicode_ws(uint32_t cp){ /* Rust char::is_whitespace set */
+    return cp==0x09||cp==0x0A||cp==0x0B||cp==0x0C||cp==0x0D||cp==0x20||cp==0x85||cp==0xA0
+        ||cp==0x1680||(cp>=0x2000&&cp<=0x200A)||cp==0x2028||cp==0x2029||cp==0x202F
+        ||cp==0x205F||cp==0x3000;}
+static uint32_t utf8_decode_at(const char*b,uint64_t len,uint64_t i,uint64_t*n){
+    unsigned char c=(unsigned char)b[i];
+    if(c<0x80){*n=1;return c;}
+    if((c&0xE0)==0xC0&&i+1<len){*n=2;return ((c&0x1F)<<6)|((unsigned char)b[i+1]&0x3F);}
+    if((c&0xF0)==0xE0&&i+2<len){*n=3;return ((c&0x0F)<<12)|(((unsigned char)b[i+1]&0x3F)<<6)|((unsigned char)b[i+2]&0x3F);}
+    if((c&0xF8)==0xF0&&i+3<len){*n=4;return ((c&0x07)<<18)|(((unsigned char)b[i+1]&0x3F)<<12)|(((unsigned char)b[i+2]&0x3F)<<6)|((unsigned char)b[i+3]&0x3F);}
+    *n=1;return c;}
 B(str_trim)(uint64_t sv,int64_t line,int64_t col){
-    omnix_string*s=(omnix_string*)(uintptr_t)sv;uint64_t a=0,b=s->len;
-    while(a<b&&(s->bytes[a]==' '||s->bytes[a]=='\t'||s->bytes[a]=='\n'||s->bytes[a]=='\r'))a++;
-    while(b>a&&(s->bytes[b-1]==' '||s->bytes[b-1]=='\t'||s->bytes[b-1]=='\n'||s->bytes[b-1]=='\r'))b--;
+    omnix_string*s=(omnix_string*)(uintptr_t)sv;uint64_t a=0,b=s->len,n=1;
+    while(a<b&&is_unicode_ws(utf8_decode_at(s->bytes,s->len,a,&n)))a+=n;
+    while(b>a){uint64_t i=b-1;while(i>a&&((unsigned char)s->bytes[i]&0xC0)==0x80)i--;
+        if(!is_unicode_ws(utf8_decode_at(s->bytes,s->len,i,&n)))break;b=i;}
     return (uint64_t)(uintptr_t)str_new(s->bytes+a,b-a,line,col);
 }
 B(str_get)(uint64_t sv,uint64_t iv,int64_t line,int64_t col){
@@ -416,7 +430,7 @@ static uint64_t str_from_c(const char*s,int64_t line,int64_t col){
     return (uint64_t)(uintptr_t)str_new(s,strlen(s),line,col);}
 B(int_to_string)(uint64_t v,int64_t line,int64_t col){char b[32];snprintf(b,sizeof b,"%lld",(long long)(int64_t)v);return str_from_c(b,line,col);}
 B(uint_to_string)(uint64_t v,int64_t line,int64_t col){char b[32];snprintf(b,sizeof b,"%llu",(unsigned long long)v);return str_from_c(b,line,col);}
-B(float_to_string)(uint64_t v,int64_t line,int64_t col){char b[64];fmt_float(bits_f64(v),b,sizeof b);return str_from_c(b,line,col);}
+B(float_to_string)(uint64_t v,int64_t line,int64_t col){char b[512];fmt_float(bits_f64(v),b,sizeof b);return str_from_c(b,line,col);}
 B(bool_to_string)(uint64_t v,int64_t line,int64_t col){return str_from_c(v?"true":"false",line,col);}
 static char *str_to_c(const omnix_string*s,int64_t line,int64_t col){
     char*b=(char*)omnix_alloc((size_t)s->len+1,line,col);
@@ -424,9 +438,9 @@ static char *str_to_c(const omnix_string*s,int64_t line,int64_t col){
 }
 B(string_to_int)(uint64_t sv,int64_t line,int64_t col){
     omnix_string*s=(omnix_string*)(uintptr_t)sv;char*b=str_to_c(s,line,col);
-    char*end=NULL;long long v=strtoll(b,&end,10);
+    char*end=NULL;errno=0;long long v=strtoll(b,&end,10);
     while(end&&(*end==' '||*end=='\t'))end++;
-    if(!end||*end||end==b){char msg[256];snprintf(msg,sizeof msg,"invalid integer: %s",b);
+    if(errno==ERANGE||!end||*end||end==b){char msg[256];snprintf(msg,sizeof msg,"invalid integer: %s",b);
         return result_err(msg,K_INT,line,col);}
     return result_ok((uint64_t)(int64_t)v,K_INT,line,col);
 }
@@ -473,7 +487,10 @@ B(read_file)(uint64_t pv,int64_t line,int64_t col){
     size_t cap=8192,len=0;char*buf=(char*)omnix_alloc(cap,line,col);size_t r;
     while((r=fread(buf+len,1,cap-len,f))>0){len+=r;
         if(len==cap){char*nb=(char*)omnix_alloc(cap*2,line,col);memcpy(nb,buf,len);buf=nb;cap*=2;}}
+    int read_bad=ferror(f);
     fclose(f);
+    if(read_bad){char msg[512];snprintf(msg,sizeof msg,"cannot read %s: No such file or directory",path);
+        return result_err(msg,K_STRING,line,col);}
     /* UTF-8 validation */
     for(size_t i=0;i<len;){unsigned char c=(unsigned char)buf[i];size_t n=
         c<0x80?1:(c&0xE0)==0xC0?2:(c&0xF0)==0xE0?3:(c&0xF8)==0xF0?4:0;

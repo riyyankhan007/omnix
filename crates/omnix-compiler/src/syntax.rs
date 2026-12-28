@@ -305,6 +305,12 @@ fn lex(source: &str, limits: &Limits) -> Result<Vec<Token>> {
     let mut out = Vec::new();
     let mut nesting = 0usize;
     let mut functions = 0usize;
+    // Mirror Python oracle check_source_limits: reject unary chains in
+    // the lexer, before recursive descent, with OMX-LIMIT-006. This is
+    // deterministic on every platform/stack size (Windows debug CI
+    // overflowed at depth ~42 with 1 MiB main-thread stack).
+    let mut unary_run = 0usize;
+    let mut prev_operand = false;
     let adv = |i: &mut usize, line: &mut u32, col: &mut u32, n: usize, src: &str| {
         for c in src[*i..*i + n].chars() {
             if c == '\n' {
@@ -484,6 +490,30 @@ fn lex(source: &str, limits: &Limits) -> Result<Vec<Token>> {
             tok = Tok::Op(op);
             len = n;
         }
+        if matches!(tok, Tok::Op("!") | Tok::Op("-")) && !prev_operand {
+            unary_run += 1;
+            if unary_run > limits.max_expr_depth {
+                return Err(err(
+                    "OMX-LIMIT-006",
+                    "unary/expression depth exceeds limit",
+                    span,
+                ));
+            }
+        } else {
+            unary_run = 0;
+        }
+        prev_operand = matches!(
+            tok,
+            Tok::Id(_)
+                | Tok::Int(_)
+                | Tok::Float(_)
+                | Tok::UInt(_)
+                | Tok::Str(_)
+                | Tok::True
+                | Tok::False
+                | Tok::Op("}")
+                | Tok::Op(")")
+        );
         out.push(Token { tok, span });
         if out.len() > limits.max_tokens {
             return Err(err("OMX-LIMIT-002", "token count exceeds limit", span));
@@ -707,6 +737,8 @@ struct Parser {
     limits: Limits,
     expr_depth: usize,
     block_depth: usize,
+    stmt_depth: usize,
+    typ_depth: usize,
     diags: Vec<Diagnostic>,
     recovering: bool,
 }
@@ -744,6 +776,21 @@ impl Parser {
         }
     }
     fn typ(&mut self) -> Result<Ty> {
+        self.typ_depth += 1;
+        if self.typ_depth > self.limits.max_ast_depth {
+            self.typ_depth -= 1;
+            return Err(err(
+                "OMX-LIMIT-006",
+                "type nesting depth exceeds limit",
+                self.peek().span,
+            ));
+        }
+        let r = self.typ_inner();
+        self.typ_depth -= 1;
+        r
+    }
+    #[inline(never)]
+    fn typ_inner(&mut self) -> Result<Ty> {
         let (s, span) = self.need_id()?;
         let simple = match s.as_str() {
             "Int" => Some(Ty::Int),
@@ -1090,121 +1137,34 @@ impl Parser {
         Ok(out)
     }
     fn stmt(&mut self) -> Result<Stmt> {
+        // Bounds else-if chains and nested statements deterministically
+        // before stack exhaustion (block_depth alone misses else-if).
+        self.stmt_depth += 1;
+        if self.stmt_depth > self.limits.max_ast_depth {
+            self.stmt_depth -= 1;
+            return Err(err(
+                "OMX-LIMIT-006",
+                "statement nesting depth exceeds limit",
+                self.peek().span,
+            ));
+        }
+        let r = self.stmt_inner();
+        self.stmt_depth -= 1;
+        r
+    }
+    #[inline(never)]
+    #[allow(unused_variables, unreachable_code)] // extracted-arm bindings
+    fn stmt_inner(&mut self) -> Result<Stmt> {
         let t = self.peek().clone();
         match t.tok {
-            Tok::Let | Tok::Var => {
-                self.take();
-                let (name, _) = self.need_id()?;
-                let declared = if self.accept_op(":") {
-                    Some(self.typ()?)
-                } else {
-                    None
-                };
-                self.need_op("=")?;
-                let expr = self.expr(1)?;
-                self.need_op(";")?;
-                Ok(Stmt {
-                    span: t.span,
-                    kind: StmtKind::Bind {
-                        name,
-                        declared,
-                        expr,
-                        mutable: t.tok == Tok::Var,
-                    },
-                })
-            }
-            Tok::Return => {
-                self.take();
-                let expr = if self.peek().tok == Tok::Op(";") {
-                    None
-                } else {
-                    Some(self.expr(1)?)
-                };
-                self.need_op(";")?;
-                Ok(Stmt {
-                    span: t.span,
-                    kind: StmtKind::Return(expr),
-                })
-            }
-            Tok::If => {
-                self.take();
-                let cond = self.expr(1)?;
-                let yes = self.block()?;
-                let no = if self.peek().tok == Tok::Else {
-                    self.take();
-                    if self.peek().tok == Tok::If {
-                        vec![self.stmt()?]
-                    } else {
-                        self.block()?
-                    }
-                } else {
-                    Vec::new()
-                };
-                Ok(Stmt {
-                    span: t.span,
-                    kind: StmtKind::If { cond, yes, no },
-                })
-            }
-            Tok::While => {
-                self.take();
-                let cond = self.expr(1)?;
-                let body = self.block()?;
-                Ok(Stmt {
-                    span: t.span,
-                    kind: StmtKind::While { cond, body },
-                })
-            }
-            Tok::For => {
-                self.take();
-                let (name, _) = self.need_id()?;
-                if self.take().tok != Tok::In {
-                    return Err(err("OMX-COMP-001", "expected in", t.span));
-                }
-                let iter = self.expr(1)?;
-                let body = self.block()?;
-                Ok(Stmt {
-                    span: t.span,
-                    kind: StmtKind::For { name, iter, body },
-                })
-            }
-            Tok::Match => {
-                self.take();
-                let scrut = self.expr(1)?;
-                self.need_op("{")?;
-                let mut arms = Vec::new();
-                while self.peek().tok != Tok::Op("}") {
-                    let ps = self.peek().span;
-                    let pattern = self.pattern()?;
-                    self.need_op("=>")?;
-                    let body = self.block()?;
-                    arms.push(MatchArm {
-                        pattern,
-                        span: ps,
-                        body,
-                    });
-                }
-                self.need_op("}")?;
-                Ok(Stmt {
-                    span: t.span,
-                    kind: StmtKind::Match { scrut, arms },
-                })
-            }
-            Tok::Break => {
-                self.take();
-                self.need_op(";")?;
-                Ok(Stmt {
-                    span: t.span,
-                    kind: StmtKind::Break,
-                })
-            }
-            Tok::Continue => {
-                self.take();
-                self.need_op(";")?;
-                Ok(Stmt {
-                    span: t.span,
-                    kind: StmtKind::Continue,
-                })
-            }
+            Tok::Let | Tok::Var => self.parse_stmt_0_tok_let_tok_var(t),
+            Tok::Return => self.parse_stmt_1_tok_return(t),
+            Tok::If => self.parse_stmt_2_tok_if(t),
+            Tok::While => self.parse_stmt_3_tok_while(t),
+            Tok::For => self.parse_stmt_4_tok_for(t),
+            Tok::Match => self.parse_stmt_5_tok_match(t),
+            Tok::Break => self.parse_stmt_6_tok_break(t),
+            Tok::Continue => self.parse_stmt_7_tok_continue(t),
             Tok::Id(ref name)
                 if self.toks.get(self.i + 1).map(|x| &x.tok) == Some(&Tok::Op("."))
                     && matches!(self.toks.get(self.i + 2).map(|x| &x.tok), Some(Tok::Id(_)))
@@ -1235,15 +1195,147 @@ impl Parser {
                     kind: StmtKind::Assign { name, expr },
                 })
             }
-            _ => {
-                let expr = self.expr(1)?;
-                self.need_op(";")?;
-                Ok(Stmt {
-                    span: t.span,
-                    kind: StmtKind::Expr(expr),
-                })
-            }
+            _ => self.parse_stmt_8_(t),
         }
+    }
+    #[inline(never)]
+    #[allow(unused_variables, unreachable_code)]
+    fn parse_stmt_0_tok_let_tok_var(&mut self, t: Token) -> Result<Stmt> {
+        self.take();
+        let (name, _) = self.need_id()?;
+        let declared = if self.accept_op(":") {
+            Some(self.typ()?)
+        } else {
+            None
+        };
+        self.need_op("=")?;
+        let expr = self.expr(1)?;
+        self.need_op(";")?;
+        Ok(Stmt {
+            span: t.span,
+            kind: StmtKind::Bind {
+                name,
+                declared,
+                expr,
+                mutable: t.tok == Tok::Var,
+            },
+        })
+    }
+    #[inline(never)]
+    #[allow(unused_variables, unreachable_code)]
+    fn parse_stmt_1_tok_return(&mut self, t: Token) -> Result<Stmt> {
+        self.take();
+        let expr = if self.peek().tok == Tok::Op(";") {
+            None
+        } else {
+            Some(self.expr(1)?)
+        };
+        self.need_op(";")?;
+        Ok(Stmt {
+            span: t.span,
+            kind: StmtKind::Return(expr),
+        })
+    }
+    #[inline(never)]
+    #[allow(unused_variables, unreachable_code)]
+    fn parse_stmt_2_tok_if(&mut self, t: Token) -> Result<Stmt> {
+        self.take();
+        let cond = self.expr(1)?;
+        let yes = self.block()?;
+        let no = if self.peek().tok == Tok::Else {
+            self.take();
+            if self.peek().tok == Tok::If {
+                vec![self.stmt()?]
+            } else {
+                self.block()?
+            }
+        } else {
+            Vec::new()
+        };
+        Ok(Stmt {
+            span: t.span,
+            kind: StmtKind::If { cond, yes, no },
+        })
+    }
+    #[inline(never)]
+    #[allow(unused_variables, unreachable_code)]
+    fn parse_stmt_3_tok_while(&mut self, t: Token) -> Result<Stmt> {
+        self.take();
+        let cond = self.expr(1)?;
+        let body = self.block()?;
+        Ok(Stmt {
+            span: t.span,
+            kind: StmtKind::While { cond, body },
+        })
+    }
+    #[inline(never)]
+    #[allow(unused_variables, unreachable_code)]
+    fn parse_stmt_4_tok_for(&mut self, t: Token) -> Result<Stmt> {
+        self.take();
+        let (name, _) = self.need_id()?;
+        if self.take().tok != Tok::In {
+            return Err(err("OMX-COMP-001", "expected in", t.span));
+        }
+        let iter = self.expr(1)?;
+        let body = self.block()?;
+        Ok(Stmt {
+            span: t.span,
+            kind: StmtKind::For { name, iter, body },
+        })
+    }
+    #[inline(never)]
+    #[allow(unused_variables, unreachable_code)]
+    fn parse_stmt_5_tok_match(&mut self, t: Token) -> Result<Stmt> {
+        self.take();
+        let scrut = self.expr(1)?;
+        self.need_op("{")?;
+        let mut arms = Vec::new();
+        while self.peek().tok != Tok::Op("}") {
+            let ps = self.peek().span;
+            let pattern = self.pattern()?;
+            self.need_op("=>")?;
+            let body = self.block()?;
+            arms.push(MatchArm {
+                pattern,
+                span: ps,
+                body,
+            });
+        }
+        self.need_op("}")?;
+        Ok(Stmt {
+            span: t.span,
+            kind: StmtKind::Match { scrut, arms },
+        })
+    }
+    #[inline(never)]
+    #[allow(unused_variables, unreachable_code)]
+    fn parse_stmt_6_tok_break(&mut self, t: Token) -> Result<Stmt> {
+        self.take();
+        self.need_op(";")?;
+        Ok(Stmt {
+            span: t.span,
+            kind: StmtKind::Break,
+        })
+    }
+    #[inline(never)]
+    #[allow(unused_variables, unreachable_code)]
+    fn parse_stmt_7_tok_continue(&mut self, t: Token) -> Result<Stmt> {
+        self.take();
+        self.need_op(";")?;
+        Ok(Stmt {
+            span: t.span,
+            kind: StmtKind::Continue,
+        })
+    }
+    #[inline(never)]
+    #[allow(unused_variables, unreachable_code)]
+    fn parse_stmt_8_(&mut self, t: Token) -> Result<Stmt> {
+        let expr = self.expr(1)?;
+        self.need_op(";")?;
+        Ok(Stmt {
+            span: t.span,
+            kind: StmtKind::Expr(expr),
+        })
     }
     fn expr(&mut self, min: u8) -> Result<Expr> {
         self.expr_depth += 1;
@@ -1259,203 +1351,97 @@ impl Parser {
         self.expr_depth -= 1;
         r
     }
+    /// Stack-safe prefix parsing: a run of `!`/`-` is consumed
+    /// iteratively, not by recursive descent. Logical depth accounting
+    /// is preserved exactly: k prefix ops plus the operand occupy
+    /// expr_depth + k levels, rejected with OMX-LIMIT-006 beyond the
+    /// limit (the lexer pre-check normally rejects long runs first).
+    #[inline(never)]
+    fn prefix_expr(&mut self, first_op: &'static str, first_span: Span) -> Result<Expr> {
+        let mut ops: Vec<(&'static str, Span)> = vec![(first_op, first_span)];
+        loop {
+            match self.peek().tok {
+                Tok::Op("!") => {
+                    let t = self.take();
+                    ops.push(("!", t.span));
+                }
+                Tok::Op("-") => {
+                    let t = self.take();
+                    ops.push(("-", t.span));
+                }
+                _ => break,
+            }
+            if self.expr_depth + ops.len() > self.limits.max_expr_depth {
+                return Err(err(
+                    "OMX-LIMIT-006",
+                    "expression depth exceeds limit",
+                    self.peek().span,
+                ));
+            }
+        }
+        // i64::MIN literal: innermost `-` directly before the literal.
+        let mut base = if ops.last().map(|o| o.0) == Some("-")
+            && matches!(&self.peek().tok, Tok::Int(v) if v == "9223372036854775808")
+        {
+            self.take();
+            let (_, span) = ops.pop().unwrap();
+            Expr {
+                span,
+                kind: ExprKind::Literal(Value::Int(i64::MIN)),
+            }
+        } else {
+            self.expr(7)?
+        };
+        for (op, span) in ops.into_iter().rev() {
+            base = Expr {
+                span,
+                kind: ExprKind::Unary {
+                    op,
+                    expr: Box::new(base),
+                },
+            };
+        }
+        Ok(base)
+    }
+    #[inline(never)]
+    #[allow(unused_variables, unreachable_code)] // extracted-arm bindings
     fn expr_inner(&mut self, min: u8) -> Result<Expr> {
         let t = self.take();
-        let mut left = match t.tok {
-            Tok::Op("!") => {
-                let e = self.expr(7)?;
-                Expr {
-                    span: t.span,
-                    kind: ExprKind::Unary {
-                        op: "!",
-                        expr: Box::new(e),
-                    },
-                }
-            }
-            Tok::Op("-") => {
-                if matches!(&self.peek().tok,Tok::Int(s) if s=="9223372036854775808") {
-                    self.take();
-                    Expr {
-                        span: t.span,
-                        kind: ExprKind::Literal(Value::Int(i64::MIN)),
-                    }
-                } else {
-                    let e = self.expr(7)?;
-                    Expr {
-                        span: t.span,
-                        kind: ExprKind::Unary {
-                            op: "-",
-                            expr: Box::new(e),
-                        },
-                    }
-                }
-            }
-            Tok::Op("(") => {
-                let e = self.expr(1)?;
-                self.need_op(")")?;
-                e
-            }
-            Tok::Int(s) => {
-                if s.len() > 19 {
-                    return Err(err("OMX-TYPE-002", "integer out of range", t.span));
-                }
-                let v: i64 = s
-                    .parse()
-                    .map_err(|_| err("OMX-TYPE-002", "integer out of range", t.span))?;
-                Expr {
-                    span: t.span,
-                    kind: ExprKind::Literal(Value::Int(v)),
-                }
-            }
+        let span = t.span;
+        let left = match &t.tok {
+            Tok::Op("!") => self.prefix_expr("!", t.span)?,
+            Tok::Op("-") => self.prefix_expr("-", t.span)?,
+            Tok::Op("(") => self.parse_expr_0_tok_op(t)?,
+            Tok::Int(_) => self.parse_expr_1_tok_int_s(t)?,
             Tok::Str(s) => Expr {
-                span: t.span,
-                kind: ExprKind::Literal(Value::String(s)),
+                span,
+                kind: ExprKind::Literal(Value::String(s.clone())),
             },
-            Tok::Float(x) => {
-                let v: f64 = x
-                    .parse()
-                    .map_err(|_| err("OMX-TYPE-002", "float out of range", t.span))?;
-                if !v.is_finite() {
-                    return Err(err("OMX-TYPE-002", "float literal must be finite", t.span));
-                }
-                Expr {
-                    span: t.span,
-                    kind: ExprKind::Literal(Value::Float(v)),
-                }
-            }
-            Tok::UInt(x) => {
-                let v: u64 = x
-                    .parse()
-                    .map_err(|_| err("OMX-TYPE-002", "unsigned integer out of range", t.span))?;
-                Expr {
-                    span: t.span,
-                    kind: ExprKind::Literal(Value::UInt(v)),
-                }
-            }
-            Tok::Op("[") => {
-                let mut items = Vec::new();
-                if self.peek().tok != Tok::Op("]") {
-                    loop {
-                        items.push(self.expr(1)?);
-                        if !self.accept_op(",") {
-                            break;
-                        }
-                        if self.peek().tok == Tok::Op("]") {
-                            break;
-                        }
-                    }
-                }
-                self.need_op("]")?;
-                Expr {
-                    span: t.span,
-                    kind: ExprKind::List(items),
-                }
-            }
-            Tok::Match => {
-                let scrut = self.expr(1)?;
-                self.need_op("{")?;
-                let mut arms = Vec::new();
-                while self.peek().tok != Tok::Op("}") {
-                    let ps = self.peek().span;
-                    let pattern = self.pattern()?;
-                    self.need_op("=>")?;
-                    let expr = self.expr(1)?;
-                    arms.push(MatchArmExpr {
-                        pattern,
-                        span: ps,
-                        expr,
-                    });
-                    if !self.accept_op(",") {
-                        break;
-                    }
-                }
-                self.need_op("}")?;
-                Expr {
-                    span: t.span,
-                    kind: ExprKind::MatchExpr {
-                        scrut: Box::new(scrut),
-                        arms,
-                    },
-                }
-            }
+            Tok::Float(_) => self.parse_expr_2_tok_float_x(t)?,
+            Tok::UInt(_) => self.parse_expr_3_tok_uint_x(t)?,
+            Tok::Op("[") => self.parse_expr_4_tok_op(t)?,
+            Tok::Match => self.parse_expr_5_tok_match(t)?,
             Tok::True => Expr {
-                span: t.span,
+                span,
                 kind: ExprKind::Literal(Value::Bool(true)),
             },
             Tok::False => Expr {
-                span: t.span,
+                span,
                 kind: ExprKind::Literal(Value::Bool(false)),
             },
-            Tok::Id(name) => {
-                if matches!(self.type_names.get(&name), Some(Ty::Record(_)))
-                    && self.peek().tok == Tok::Op("{")
-                {
-                    self.take();
-                    let mut fields = Vec::new();
-                    while self.peek().tok != Tok::Op("}") {
-                        let (f, _) = self.need_id()?;
-                        self.need_op(":")?;
-                        let e = self.expr(1)?;
-                        fields.push((f, e));
-                        if !self.accept_op(",") {
-                            break;
-                        }
-                    }
-                    self.need_op("}")?;
-                    Expr {
-                        span: t.span,
-                        kind: ExprKind::RecordLit { name, fields },
-                    }
-                } else if matches!(self.type_names.get(&name), Some(Ty::Enum(_)))
-                    && self.peek().tok == Tok::Op(".")
-                {
-                    self.take();
-                    let (variant, _) = self.need_id()?;
-                    let arg = if self.accept_op("(") {
-                        let e = self.expr(1)?;
-                        self.need_op(")")?;
-                        Some(Box::new(e))
-                    } else {
-                        None
-                    };
-                    Expr {
-                        span: t.span,
-                        kind: ExprKind::EnumCtor {
-                            enum_name: name,
-                            variant,
-                            arg,
-                        },
-                    }
-                } else if self.accept_op("(") {
-                    let mut args = Vec::new();
-                    if self.peek().tok != Tok::Op(")") {
-                        loop {
-                            args.push(self.expr(1)?);
-                            if !self.accept_op(",") {
-                                break;
-                            }
-                        }
-                    }
-                    self.need_op(")")?;
-                    Expr {
-                        span: t.span,
-                        kind: ExprKind::Call { name, args },
-                    }
-                } else {
-                    Expr {
-                        span: t.span,
-                        kind: ExprKind::Name(name),
-                    }
-                }
-            }
+            Tok::Id(_) => self.parse_expr_6_tok_id_name(t)?,
             _ => return Err(err("OMX-COMP-001", "expected expression", t.span)),
         };
+        self.finish_expr(left, span, min)
+    }
+    #[inline(never)]
+    fn finish_expr(&mut self, mut left: Expr, span: Span, min: u8) -> Result<Expr> {
         loop {
             if self.accept_op("[") {
                 let idx = self.expr(1)?;
                 self.need_op("]")?;
                 left = Expr {
-                    span: t.span,
+                    span,
                     kind: ExprKind::Index {
                         base: Box::new(left),
                         index: Box::new(idx),
@@ -1466,7 +1452,7 @@ impl Parser {
                 self.take();
                 let (field, _) = self.need_id()?;
                 left = Expr {
-                    span: t.span,
+                    span,
                     kind: ExprKind::Field {
                         base: Box::new(left),
                         field,
@@ -1509,6 +1495,198 @@ impl Parser {
         }
         Ok(left)
     }
+    #[inline(never)]
+    #[allow(unused_variables, unreachable_code)]
+    fn parse_expr_0_tok_op(&mut self, t: Token) -> Result<Expr> {
+        let Tok::Op("(") = t.tok else { unreachable!() };
+        Ok({
+            let e = self.expr(1)?;
+            self.need_op(")")?;
+            e
+        })
+    }
+    #[inline(never)]
+    #[allow(unused_variables, unreachable_code)]
+    fn parse_expr_1_tok_int_s(&mut self, t: Token) -> Result<Expr> {
+        let Tok::Int(s) = t.tok else { unreachable!() };
+        Ok({
+            if s.len() > 19 {
+                return Err(err("OMX-TYPE-002", "integer out of range", t.span));
+            }
+            let v: i64 = s
+                .parse()
+                .map_err(|_| err("OMX-TYPE-002", "integer out of range", t.span))?;
+            Expr {
+                span: t.span,
+                kind: ExprKind::Literal(Value::Int(v)),
+            }
+        })
+    }
+    #[inline(never)]
+    #[allow(unused_variables, unreachable_code)]
+    fn parse_expr_2_tok_float_x(&mut self, t: Token) -> Result<Expr> {
+        let Tok::Float(x) = t.tok else { unreachable!() };
+        Ok({
+            let v: f64 = x
+                .parse()
+                .map_err(|_| err("OMX-TYPE-002", "float out of range", t.span))?;
+            if !v.is_finite() {
+                return Err(err("OMX-TYPE-002", "float literal must be finite", t.span));
+            }
+            Expr {
+                span: t.span,
+                kind: ExprKind::Literal(Value::Float(v)),
+            }
+        })
+    }
+    #[inline(never)]
+    #[allow(unused_variables, unreachable_code)]
+    fn parse_expr_3_tok_uint_x(&mut self, t: Token) -> Result<Expr> {
+        let Tok::UInt(x) = t.tok else { unreachable!() };
+        Ok({
+            let v: u64 = x
+                .parse()
+                .map_err(|_| err("OMX-TYPE-002", "unsigned integer out of range", t.span))?;
+            Expr {
+                span: t.span,
+                kind: ExprKind::Literal(Value::UInt(v)),
+            }
+        })
+    }
+    #[inline(never)]
+    #[allow(unused_variables, unreachable_code)]
+    fn parse_expr_4_tok_op(&mut self, t: Token) -> Result<Expr> {
+        let Tok::Op("[") = t.tok else { unreachable!() };
+        Ok({
+            let mut items = Vec::new();
+            if self.peek().tok != Tok::Op("]") {
+                loop {
+                    items.push(self.expr(1)?);
+                    if !self.accept_op(",") {
+                        break;
+                    }
+                    if self.peek().tok == Tok::Op("]") {
+                        break;
+                    }
+                }
+            }
+            self.need_op("]")?;
+            Expr {
+                span: t.span,
+                kind: ExprKind::List(items),
+            }
+        })
+    }
+    #[inline(never)]
+    #[allow(unused_variables, unreachable_code)]
+    fn parse_expr_5_tok_match(&mut self, t: Token) -> Result<Expr> {
+        let Tok::Match = t.tok else { unreachable!() };
+        Ok({
+            let scrut = self.expr(1)?;
+            self.need_op("{")?;
+            let mut arms = Vec::new();
+            while self.peek().tok != Tok::Op("}") {
+                let ps = self.peek().span;
+                let pattern = self.pattern()?;
+                self.need_op("=>")?;
+                let expr = self.expr(1)?;
+                arms.push(MatchArmExpr {
+                    pattern,
+                    span: ps,
+                    expr,
+                });
+                if !self.accept_op(",") {
+                    break;
+                }
+            }
+            self.need_op("}")?;
+            Expr {
+                span: t.span,
+                kind: ExprKind::MatchExpr {
+                    scrut: Box::new(scrut),
+                    arms,
+                },
+            }
+        })
+    }
+    #[inline(never)]
+    #[allow(unused_variables, unreachable_code)]
+    fn parse_expr_6_tok_id_name(&mut self, t: Token) -> Result<Expr> {
+        let Tok::Id(name) = t.tok else { unreachable!() };
+        if matches!(self.type_names.get(&name), Some(Ty::Record(_)))
+            && self.peek().tok == Tok::Op("{")
+        {
+            self.parse_record_lit(name, t.span)
+        } else if matches!(self.type_names.get(&name), Some(Ty::Enum(_)))
+            && self.peek().tok == Tok::Op(".")
+        {
+            self.parse_enum_ctor(name, t.span)
+        } else if self.peek().tok == Tok::Op("(") {
+            self.parse_call(name, t.span)
+        } else {
+            Ok(Expr {
+                span: t.span,
+                kind: ExprKind::Name(name),
+            })
+        }
+    }
+    #[inline(never)]
+    fn parse_record_lit(&mut self, name: String, span: Span) -> Result<Expr> {
+        self.take();
+        let mut fields = Vec::new();
+        while self.peek().tok != Tok::Op("}") {
+            let (f, _) = self.need_id()?;
+            self.need_op(":")?;
+            let e = self.expr(1)?;
+            fields.push((f, e));
+            if !self.accept_op(",") {
+                break;
+            }
+        }
+        self.need_op("}")?;
+        Ok(Expr {
+            span,
+            kind: ExprKind::RecordLit { name, fields },
+        })
+    }
+    #[inline(never)]
+    fn parse_enum_ctor(&mut self, name: String, span: Span) -> Result<Expr> {
+        self.take();
+        let (variant, _) = self.need_id()?;
+        let arg = if self.accept_op("(") {
+            let e = self.expr(1)?;
+            self.need_op(")")?;
+            Some(Box::new(e))
+        } else {
+            None
+        };
+        Ok(Expr {
+            span,
+            kind: ExprKind::EnumCtor {
+                enum_name: name,
+                variant,
+                arg,
+            },
+        })
+    }
+    #[inline(never)]
+    fn parse_call(&mut self, name: String, span: Span) -> Result<Expr> {
+        self.take();
+        let mut args = Vec::new();
+        if self.peek().tok != Tok::Op(")") {
+            loop {
+                args.push(self.expr(1)?);
+                if !self.accept_op(",") {
+                    break;
+                }
+            }
+        }
+        self.need_op(")")?;
+        Ok(Expr {
+            span,
+            kind: ExprKind::Call { name, args },
+        })
+    }
 }
 
 pub fn parse(source: &str, limits: &Limits) -> Result<Program> {
@@ -1521,6 +1699,8 @@ pub fn parse(source: &str, limits: &Limits) -> Result<Program> {
         limits: *limits,
         expr_depth: 0,
         block_depth: 0,
+        stmt_depth: 0,
+        typ_depth: 0,
         diags: Vec::new(),
         recovering: false,
     }
@@ -1661,6 +1841,8 @@ pub fn parse_recovering(source: &str, limits: &Limits) -> (Program, Vec<Diagnost
         limits: *limits,
         expr_depth: 0,
         block_depth: 0,
+        stmt_depth: 0,
+        typ_depth: 0,
         diags: Vec::new(),
         recovering: true,
     };

@@ -123,120 +123,17 @@ impl Builder {
         self.blocks[self.cur].term.is_some()
     }
 
+    #[allow(unused_variables, unreachable_code)] // extracted-arm bindings
     fn expr(&mut self, e: &HirExpr) -> usize {
         match &e.kind {
-            HirExprKind::Literal(v) => {
-                let d = self.temp(e.ty);
-                self.emit(Some(d), InstrKind::Const(v.clone()), e.span);
-                d
-            }
+            HirExprKind::Literal(_) => self.mir_expr_0_hirexprkind_literal_v(e),
             HirExprKind::Local(id) => *id,
-            HirExprKind::Print(a) => {
-                let v = self.expr(a);
-                self.emit(None, InstrKind::Print(v), e.span);
-                let d = self.temp(Ty::Unit);
-                self.emit(Some(d), InstrKind::Const(Value::Unit), e.span);
-                d
-            }
-            HirExprKind::Call { name, args } => {
-                let mut ids = Vec::new();
-                for a in args {
-                    ids.push(self.expr(a));
-                }
-                let d = self.temp(e.ty);
-                self.emit(
-                    Some(d),
-                    InstrKind::Call {
-                        name: name.clone(),
-                        args: ids,
-                    },
-                    e.span,
-                );
-                d
-            }
-            HirExprKind::Unary { op, expr } => {
-                let v = self.expr(expr);
-                let d = self.temp(e.ty);
-                self.emit(Some(d), InstrKind::Unary { op, expr: v }, e.span);
-                d
-            }
-            HirExprKind::Builtin { name, args } => {
-                let mut ids = Vec::new();
-                for a in args {
-                    ids.push(self.expr(a));
-                }
-                let d = self.temp(e.ty);
-                self.emit(
-                    Some(d),
-                    InstrKind::Builtin {
-                        name: name.clone(),
-                        args: ids,
-                    },
-                    e.span,
-                );
-                d
-            }
-            HirExprKind::List(items) => {
-                let ctor = match e.ty {
-                    Ty::ListInt | Ty::ArrayInt(_) => "list_int",
-                    Ty::ListString | Ty::ArrayString(_) => "list_string",
-                    Ty::ListFloat => "list_float",
-                    _ => "list_bool",
-                };
-                let list_ty = match e.ty {
-                    Ty::ArrayInt(_) => Ty::ListInt,
-                    Ty::ArrayString(_) => Ty::ListString,
-                    t => t,
-                };
-                let d = self.temp(list_ty);
-                self.emit(
-                    Some(d),
-                    InstrKind::Builtin {
-                        name: ctor.into(),
-                        args: vec![],
-                    },
-                    e.span,
-                );
-                let push = match list_ty {
-                    Ty::ListInt => "push_int",
-                    Ty::ListString => "push_string",
-                    Ty::ListFloat => "push_float",
-                    _ => "push_bool",
-                };
-                for it in items {
-                    let v = self.expr(it);
-                    let u = self.temp(Ty::Unit);
-                    self.emit(
-                        Some(u),
-                        InstrKind::Builtin {
-                            name: push.into(),
-                            args: vec![d, v],
-                        },
-                        e.span,
-                    );
-                }
-                if list_ty != e.ty {
-                    // Array value is list-backed; retype via copy to array local.
-                    let a = self.temp(e.ty);
-                    self.emit(Some(a), InstrKind::Copy(d), e.span);
-                    a
-                } else {
-                    d
-                }
-            }
-            HirExprKind::Match { scrut, arms } => {
-                let sc = self.expr(scrut);
-                let result = self.temp(e.ty);
-                self.locals[result].mutable = true;
-                self.locals[result].temp = false;
-                // Initialize before branching so merge use is dominated.
-                let init = self.default_value(e.ty, e.span);
-                self.emit(Some(result), InstrKind::Copy(init), e.span);
-                let merge = self.new_block();
-                self.match_arms_expr(sc, scrut.ty, arms, result, merge, e.span);
-                self.cur = merge;
-                result
-            }
+            HirExprKind::Print(_) => self.mir_expr_1_hirexprkind_print_a(e),
+            HirExprKind::Call { name, args } => self.mir_expr_2_hirexprkind_call_name_args(e),
+            HirExprKind::Unary { op, expr } => self.mir_expr_3_hirexprkind_unary_op_expr(e),
+            HirExprKind::Builtin { name, args } => self.mir_expr_4_hirexprkind_builtin_name_args(e),
+            HirExprKind::List(_) => self.mir_expr_5_hirexprkind_list_items(e),
+            HirExprKind::Match { scrut, arms } => self.mir_expr_6_hirexprkind_match_scrut_arms(e),
             HirExprKind::Binary { op, left, right } if *op == "&&" || *op == "||" => {
                 // Short-circuit CFG; result initialized before branch (dominance).
                 let d = self.temp(Ty::Bool);
@@ -270,21 +167,175 @@ impl Builder {
                 d
             }
             HirExprKind::Binary { op, left, right } => {
-                let l = self.expr(left);
-                let r = self.expr(right);
-                let d = self.temp(e.ty);
-                self.emit(
-                    Some(d),
-                    InstrKind::Binary {
-                        op,
-                        left: l,
-                        right: r,
-                    },
-                    e.span,
-                );
-                d
+                self.mir_expr_7_hirexprkind_binary_op_left_right(e)
             }
         }
+    }
+    #[inline(never)]
+    #[allow(unused_variables, unreachable_code)]
+    fn mir_expr_0_hirexprkind_literal_v(&mut self, e: &HirExpr) -> usize {
+        let HirExprKind::Literal(v) = &e.kind else {
+            unreachable!()
+        };
+        let d = self.temp(e.ty);
+        self.emit(Some(d), InstrKind::Const(v.clone()), e.span);
+        d
+    }
+    #[inline(never)]
+    #[allow(unused_variables, unreachable_code)]
+    fn mir_expr_1_hirexprkind_print_a(&mut self, e: &HirExpr) -> usize {
+        let HirExprKind::Print(a) = &e.kind else {
+            unreachable!()
+        };
+        let v = self.expr(a);
+        self.emit(None, InstrKind::Print(v), e.span);
+        let d = self.temp(Ty::Unit);
+        self.emit(Some(d), InstrKind::Const(Value::Unit), e.span);
+        d
+    }
+    #[inline(never)]
+    #[allow(unused_variables, unreachable_code)]
+    fn mir_expr_2_hirexprkind_call_name_args(&mut self, e: &HirExpr) -> usize {
+        let HirExprKind::Call { name, args } = &e.kind else {
+            unreachable!()
+        };
+        let mut ids = Vec::new();
+        for a in args {
+            ids.push(self.expr(a));
+        }
+        let d = self.temp(e.ty);
+        self.emit(
+            Some(d),
+            InstrKind::Call {
+                name: name.clone(),
+                args: ids,
+            },
+            e.span,
+        );
+        d
+    }
+    #[inline(never)]
+    #[allow(unused_variables, unreachable_code)]
+    fn mir_expr_3_hirexprkind_unary_op_expr(&mut self, e: &HirExpr) -> usize {
+        let HirExprKind::Unary { op, expr } = &e.kind else {
+            unreachable!()
+        };
+        let v = self.expr(expr);
+        let d = self.temp(e.ty);
+        self.emit(Some(d), InstrKind::Unary { op, expr: v }, e.span);
+        d
+    }
+    #[inline(never)]
+    #[allow(unused_variables, unreachable_code)]
+    fn mir_expr_4_hirexprkind_builtin_name_args(&mut self, e: &HirExpr) -> usize {
+        let HirExprKind::Builtin { name, args } = &e.kind else {
+            unreachable!()
+        };
+        let mut ids = Vec::new();
+        for a in args {
+            ids.push(self.expr(a));
+        }
+        let d = self.temp(e.ty);
+        self.emit(
+            Some(d),
+            InstrKind::Builtin {
+                name: name.clone(),
+                args: ids,
+            },
+            e.span,
+        );
+        d
+    }
+    #[inline(never)]
+    #[allow(unused_variables, unreachable_code)]
+    fn mir_expr_5_hirexprkind_list_items(&mut self, e: &HirExpr) -> usize {
+        let HirExprKind::List(items) = &e.kind else {
+            unreachable!()
+        };
+        let ctor = match e.ty {
+            Ty::ListInt | Ty::ArrayInt(_) => "list_int",
+            Ty::ListString | Ty::ArrayString(_) => "list_string",
+            Ty::ListFloat => "list_float",
+            _ => "list_bool",
+        };
+        let list_ty = match e.ty {
+            Ty::ArrayInt(_) => Ty::ListInt,
+            Ty::ArrayString(_) => Ty::ListString,
+            t => t,
+        };
+        let d = self.temp(list_ty);
+        self.emit(
+            Some(d),
+            InstrKind::Builtin {
+                name: ctor.into(),
+                args: vec![],
+            },
+            e.span,
+        );
+        let push = match list_ty {
+            Ty::ListInt => "push_int",
+            Ty::ListString => "push_string",
+            Ty::ListFloat => "push_float",
+            _ => "push_bool",
+        };
+        for it in items {
+            let v = self.expr(it);
+            let u = self.temp(Ty::Unit);
+            self.emit(
+                Some(u),
+                InstrKind::Builtin {
+                    name: push.into(),
+                    args: vec![d, v],
+                },
+                e.span,
+            );
+        }
+        if list_ty != e.ty {
+            // Array value is list-backed; retype via copy to array local.
+            let a = self.temp(e.ty);
+            self.emit(Some(a), InstrKind::Copy(d), e.span);
+            a
+        } else {
+            d
+        }
+    }
+    #[inline(never)]
+    #[allow(unused_variables, unreachable_code)]
+    fn mir_expr_6_hirexprkind_match_scrut_arms(&mut self, e: &HirExpr) -> usize {
+        let HirExprKind::Match { scrut, arms } = &e.kind else {
+            unreachable!()
+        };
+        let sc = self.expr(scrut);
+        let result = self.temp(e.ty);
+        self.locals[result].mutable = true;
+        self.locals[result].temp = false;
+        // Initialize before branching so merge use is dominated.
+        let init = self.default_value(e.ty, e.span);
+        self.emit(Some(result), InstrKind::Copy(init), e.span);
+        let merge = self.new_block();
+        self.match_arms_expr(sc, scrut.ty, arms, result, merge, e.span);
+        self.cur = merge;
+        result
+    }
+    #[inline(never)]
+    #[allow(unused_variables, unreachable_code)]
+    fn mir_expr_7_hirexprkind_binary_op_left_right(&mut self, e: &HirExpr) -> usize {
+        let HirExprKind::Binary { op, left, right } = &e.kind else {
+            unreachable!()
+        };
+        let l = self.expr(left);
+        let r = self.expr(right);
+        let d = self.temp(e.ty);
+        self.emit(
+            Some(d),
+            InstrKind::Binary {
+                op,
+                left: l,
+                right: r,
+            },
+            e.span,
+        );
+        d
     }
 
     fn default_value(&mut self, ty: Ty, span: Span) -> usize {

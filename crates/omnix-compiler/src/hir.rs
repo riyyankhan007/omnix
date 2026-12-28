@@ -309,6 +309,7 @@ impl Checker {
             ))
         }
     }
+    #[allow(unused_variables, unreachable_code)] // extracted-arm bindings
     fn stmt(&mut self, s: &Stmt) -> Result<(HirStmt, bool)> {
         let (kind, returned) = match &s.kind {
             StmtKind::Bind {
@@ -330,243 +331,344 @@ impl Checker {
                 let id = self.add_local(name, e.ty, *mutable);
                 (HirStmtKind::Bind { local: id, expr: e }, false)
             }
-            StmtKind::Assign { name, expr } => {
-                let id = self.lookup(name, s.span)?;
-                if !self.locals[id].mutable {
-                    return Err(err(
-                        "OMX-COMP-001",
-                        "cannot assign to immutable binding",
-                        s.span,
-                    ));
-                }
-                let want = self.locals[id].ty;
-                let e = self.expr_expected(expr, Some(want))?;
-                self.expect(e.ty, want, s.span)?;
-                (HirStmtKind::Assign { local: id, expr: e }, false)
-            }
+            StmtKind::Assign { name, expr } => return self.hir_stmt_0_stmtkind_assign_name_expr(s),
             StmtKind::FieldAssign { name, field, expr } => {
-                let id = self.lookup(name, s.span)?;
-                if !self.locals[id].mutable {
-                    return Err(err(
-                        "OMX-COMP-001",
-                        "field assignment requires var binding",
-                        s.span,
-                    ));
-                }
-                let Ty::Record(rid) = self.locals[id].ty else {
-                    return Err(err(
-                        "OMX-COMP-001",
-                        "field assignment on non-record",
-                        s.span,
-                    ));
-                };
-                let decl = self.structs[rid as usize].clone();
-                let (idx, fty) = decl
-                    .fields
-                    .iter()
-                    .enumerate()
-                    .find(|(_, f)| &f.0 == field)
-                    .map(|(i, f)| (i, f.1))
-                    .ok_or_else(|| err("OMX-COMP-001", format!("unknown field {field}"), s.span))?;
-                let e = self.expr_expected(expr, Some(fty))?;
-                self.expect(e.ty, fty, s.span)?;
-                self.effects.insert("mutation");
-                let call = HirExpr {
-                    ty: Ty::Unit,
-                    span: s.span,
-                    kind: HirExprKind::Builtin {
-                        name: format!("field_set_{rid}_{idx}"),
-                        args: vec![
-                            HirExpr {
-                                ty: Ty::Record(rid),
-                                span: s.span,
-                                kind: HirExprKind::Local(id),
-                            },
-                            e,
-                        ],
-                    },
-                };
-                (HirStmtKind::Expr(call), false)
+                return self.hir_stmt_1_stmtkind_fieldassign_name_field_expr(s)
             }
             StmtKind::IndexAssign { name, index, expr } => {
-                let id = self.lookup(name, s.span)?;
-                let lty = self.locals[id].ty;
-                let elem = lty
-                    .elem()
-                    .ok_or_else(|| err("OMX-COMP-001", "index assignment on non-list", s.span))?;
-                let idx = self.expr(index)?;
-                self.expect(idx.ty, Ty::Int, s.span)?;
-                let e = self.expr_expected(expr, Some(elem))?;
-                self.expect(e.ty, elem, s.span)?;
-                let bname = match elem {
-                    Ty::Int => "index_set_int",
-                    Ty::String => "index_set_string",
-                    _ => {
-                        return Err(err(
-                            "OMX-COMP-001",
-                            "index assignment supports Int/String lists in G4",
-                            s.span,
-                        ))
-                    }
-                };
-                self.effects.insert("mutation");
-                let call = HirExpr {
-                    ty: Ty::Unit,
-                    span: s.span,
-                    kind: HirExprKind::Builtin {
-                        name: bname.into(),
-                        args: vec![
-                            HirExpr {
-                                ty: lty,
-                                span: s.span,
-                                kind: HirExprKind::Local(id),
-                            },
-                            idx,
-                            e,
-                        ],
-                    },
-                };
-                (HirStmtKind::Expr(call), false)
+                return self.hir_stmt_2_stmtkind_indexassign_name_index_expr(s)
             }
-            StmtKind::Return(expr) => {
-                let e = match expr {
-                    Some(x) => Some(self.expr_expected(x, Some(self.result))?),
-                    None => None,
-                };
-                self.expect(
-                    e.as_ref().map(|x| x.ty).unwrap_or(Ty::Unit),
-                    self.result,
-                    s.span,
-                )?;
-                (HirStmtKind::Return(e), true)
-            }
-            StmtKind::If { cond, yes, no } => {
-                let c = self.expr(cond)?;
-                self.expect(c.ty, Ty::Bool, s.span)?;
-                let (y, yr) = self.block(yes, true)?;
-                let (n, nr) = self.block(no, true)?;
-                (
-                    HirStmtKind::If {
-                        cond: c,
-                        yes: y,
-                        no: n,
-                    },
-                    yr && nr,
-                )
-            }
-            StmtKind::While { cond, body } => {
-                let c = self.expr(cond)?;
-                self.expect(c.ty, Ty::Bool, s.span)?;
-                self.loop_depth += 1;
-                let r = self.block(body, true);
-                self.loop_depth -= 1;
-                let (b, _) = r?;
-                (HirStmtKind::While { cond: c, body: b }, false)
-            }
+            StmtKind::Return(_) => return self.hir_stmt_3_stmtkind_return_expr(s),
+            StmtKind::If { cond, yes, no } => return self.hir_stmt_4_stmtkind_if_cond_yes_no(s),
+            StmtKind::While { cond, body } => return self.hir_stmt_5_stmtkind_while_cond_body(s),
             StmtKind::For { name, iter, body } => {
-                let it = self.expr(iter)?;
-                let elem = it
-                    .ty
-                    .elem()
-                    .ok_or_else(|| err("OMX-COMP-001", "for requires a list/array", s.span))?;
-                self.scopes.push(HashMap::new());
-                let local = self.add_local(name, elem, false);
-                self.loop_depth += 1;
-                // Body shares the loop scope (binding visible), nested decls ok.
-                let mut out = Vec::new();
-                let mut res = Ok(());
-                for st in body {
-                    match self.stmt(st) {
-                        Ok((h, _)) => out.push(h),
-                        Err(e) => {
-                            res = Err(e);
-                            break;
-                        }
-                    }
-                }
-                self.loop_depth -= 1;
-                self.scopes.pop();
-                res?;
-                (
-                    HirStmtKind::For {
-                        local,
-                        iter: it,
-                        body: out,
-                    },
-                    false,
-                )
+                return self.hir_stmt_6_stmtkind_for_name_iter_body(s)
             }
-            StmtKind::Match { scrut, arms } => {
-                let sc = self.expr(scrut)?;
-                self.check_exhaustive(
-                    &arms.iter().map(|a| &a.pattern).collect::<Vec<_>>(),
-                    sc.ty,
-                    s.span,
-                )?;
-                let mut harms = Vec::new();
-                let mut all_return = !arms.is_empty();
-                for a in arms {
-                    self.scopes.push(HashMap::new());
-                    let binding = self.pattern_binding(&a.pattern, sc.ty, a.span);
-                    let r = match binding {
-                        Ok(b) => {
-                            let mut out = Vec::new();
-                            let mut ret = false;
-                            let mut res = Ok(());
-                            for st in &a.body {
-                                if ret {
-                                    res =
-                                        Err(err("OMX-COMP-001", "unreachable statement", st.span));
-                                    break;
-                                }
-                                match self.stmt(st) {
-                                    Ok((h, r)) => {
-                                        out.push(h);
-                                        ret = r;
-                                    }
-                                    Err(e) => {
-                                        res = Err(e);
-                                        break;
-                                    }
-                                }
-                            }
-                            res.map(|_| (b, out, ret))
-                        }
-                        Err(e) => Err(e),
-                    };
-                    self.scopes.pop();
-                    let (binding, body, ret) = r?;
-                    all_return = all_return && ret;
-                    harms.push(HirArm {
-                        pattern: a.pattern.clone(),
-                        binding,
-                        span: a.span,
-                        body,
-                    });
-                }
-                (
-                    HirStmtKind::Match {
-                        scrut: sc,
-                        arms: harms,
-                    },
-                    all_return,
-                )
-            }
-            StmtKind::Break => {
-                if self.loop_depth == 0 {
-                    return Err(err("OMX-COMP-001", "break outside loop", s.span));
-                }
-                (HirStmtKind::Break, false)
-            }
-            StmtKind::Continue => {
-                if self.loop_depth == 0 {
-                    return Err(err("OMX-COMP-001", "continue outside loop", s.span));
-                }
-                (HirStmtKind::Continue, false)
-            }
+            StmtKind::Match { scrut, arms } => return self.hir_stmt_7_stmtkind_match_scrut_arms(s),
+            StmtKind::Break => return self.hir_stmt_8_stmtkind_break(s),
+            StmtKind::Continue => return self.hir_stmt_9_stmtkind_continue(s),
             StmtKind::Expr(expr) => (HirStmtKind::Expr(self.expr(expr)?), false),
         };
         Ok((HirStmt { span: s.span, kind }, returned))
+    }
+    #[inline(never)]
+    #[allow(unused_variables, unreachable_code)]
+    fn hir_stmt_0_stmtkind_assign_name_expr(&mut self, s: &Stmt) -> Result<(HirStmt, bool)> {
+        let StmtKind::Assign { name, expr } = &s.kind else {
+            unreachable!()
+        };
+        let (kind, diverges) = {
+            let id = self.lookup(name, s.span)?;
+            if !self.locals[id].mutable {
+                return Err(err(
+                    "OMX-COMP-001",
+                    "cannot assign to immutable binding",
+                    s.span,
+                ));
+            }
+            let want = self.locals[id].ty;
+            let e = self.expr_expected(expr, Some(want))?;
+            self.expect(e.ty, want, s.span)?;
+            (HirStmtKind::Assign { local: id, expr: e }, false)
+        };
+        Ok((HirStmt { span: s.span, kind }, diverges))
+    }
+    #[inline(never)]
+    #[allow(unused_variables, unreachable_code)]
+    fn hir_stmt_1_stmtkind_fieldassign_name_field_expr(
+        &mut self,
+        s: &Stmt,
+    ) -> Result<(HirStmt, bool)> {
+        let StmtKind::FieldAssign { name, field, expr } = &s.kind else {
+            unreachable!()
+        };
+        let (kind, diverges) = {
+            let id = self.lookup(name, s.span)?;
+            if !self.locals[id].mutable {
+                return Err(err(
+                    "OMX-COMP-001",
+                    "field assignment requires var binding",
+                    s.span,
+                ));
+            }
+            let Ty::Record(rid) = self.locals[id].ty else {
+                return Err(err(
+                    "OMX-COMP-001",
+                    "field assignment on non-record",
+                    s.span,
+                ));
+            };
+            let decl = self.structs[rid as usize].clone();
+            let (idx, fty) = decl
+                .fields
+                .iter()
+                .enumerate()
+                .find(|(_, f)| &f.0 == field)
+                .map(|(i, f)| (i, f.1))
+                .ok_or_else(|| err("OMX-COMP-001", format!("unknown field {field}"), s.span))?;
+            let e = self.expr_expected(expr, Some(fty))?;
+            self.expect(e.ty, fty, s.span)?;
+            self.effects.insert("mutation");
+            let call = HirExpr {
+                ty: Ty::Unit,
+                span: s.span,
+                kind: HirExprKind::Builtin {
+                    name: format!("field_set_{rid}_{idx}"),
+                    args: vec![
+                        HirExpr {
+                            ty: Ty::Record(rid),
+                            span: s.span,
+                            kind: HirExprKind::Local(id),
+                        },
+                        e,
+                    ],
+                },
+            };
+            (HirStmtKind::Expr(call), false)
+        };
+        Ok((HirStmt { span: s.span, kind }, diverges))
+    }
+    #[inline(never)]
+    #[allow(unused_variables, unreachable_code)]
+    fn hir_stmt_2_stmtkind_indexassign_name_index_expr(
+        &mut self,
+        s: &Stmt,
+    ) -> Result<(HirStmt, bool)> {
+        let StmtKind::IndexAssign { name, index, expr } = &s.kind else {
+            unreachable!()
+        };
+        let (kind, diverges) = {
+            let id = self.lookup(name, s.span)?;
+            let lty = self.locals[id].ty;
+            let elem = lty
+                .elem()
+                .ok_or_else(|| err("OMX-COMP-001", "index assignment on non-list", s.span))?;
+            let idx = self.expr(index)?;
+            self.expect(idx.ty, Ty::Int, s.span)?;
+            let e = self.expr_expected(expr, Some(elem))?;
+            self.expect(e.ty, elem, s.span)?;
+            let bname = match elem {
+                Ty::Int => "index_set_int",
+                Ty::String => "index_set_string",
+                _ => {
+                    return Err(err(
+                        "OMX-COMP-001",
+                        "index assignment supports Int/String lists in G4",
+                        s.span,
+                    ))
+                }
+            };
+            self.effects.insert("mutation");
+            let call = HirExpr {
+                ty: Ty::Unit,
+                span: s.span,
+                kind: HirExprKind::Builtin {
+                    name: bname.into(),
+                    args: vec![
+                        HirExpr {
+                            ty: lty,
+                            span: s.span,
+                            kind: HirExprKind::Local(id),
+                        },
+                        idx,
+                        e,
+                    ],
+                },
+            };
+            (HirStmtKind::Expr(call), false)
+        };
+        Ok((HirStmt { span: s.span, kind }, diverges))
+    }
+    #[inline(never)]
+    #[allow(unused_variables, unreachable_code)]
+    fn hir_stmt_3_stmtkind_return_expr(&mut self, s: &Stmt) -> Result<(HirStmt, bool)> {
+        let StmtKind::Return(expr) = &s.kind else {
+            unreachable!()
+        };
+        let (kind, diverges) = {
+            let e = match expr {
+                Some(x) => Some(self.expr_expected(x, Some(self.result))?),
+                None => None,
+            };
+            self.expect(
+                e.as_ref().map(|x| x.ty).unwrap_or(Ty::Unit),
+                self.result,
+                s.span,
+            )?;
+            (HirStmtKind::Return(e), true)
+        };
+        Ok((HirStmt { span: s.span, kind }, diverges))
+    }
+    #[inline(never)]
+    #[allow(unused_variables, unreachable_code)]
+    fn hir_stmt_4_stmtkind_if_cond_yes_no(&mut self, s: &Stmt) -> Result<(HirStmt, bool)> {
+        let StmtKind::If { cond, yes, no } = &s.kind else {
+            unreachable!()
+        };
+        let (kind, diverges) = {
+            let c = self.expr(cond)?;
+            self.expect(c.ty, Ty::Bool, s.span)?;
+            let (y, yr) = self.block(yes, true)?;
+            let (n, nr) = self.block(no, true)?;
+            (
+                HirStmtKind::If {
+                    cond: c,
+                    yes: y,
+                    no: n,
+                },
+                yr && nr,
+            )
+        };
+        Ok((HirStmt { span: s.span, kind }, diverges))
+    }
+    #[inline(never)]
+    #[allow(unused_variables, unreachable_code)]
+    fn hir_stmt_5_stmtkind_while_cond_body(&mut self, s: &Stmt) -> Result<(HirStmt, bool)> {
+        let StmtKind::While { cond, body } = &s.kind else {
+            unreachable!()
+        };
+        let (kind, diverges) = {
+            let c = self.expr(cond)?;
+            self.expect(c.ty, Ty::Bool, s.span)?;
+            self.loop_depth += 1;
+            let r = self.block(body, true);
+            self.loop_depth -= 1;
+            let (b, _) = r?;
+            (HirStmtKind::While { cond: c, body: b }, false)
+        };
+        Ok((HirStmt { span: s.span, kind }, diverges))
+    }
+    #[inline(never)]
+    #[allow(unused_variables, unreachable_code)]
+    fn hir_stmt_6_stmtkind_for_name_iter_body(&mut self, s: &Stmt) -> Result<(HirStmt, bool)> {
+        let StmtKind::For { name, iter, body } = &s.kind else {
+            unreachable!()
+        };
+        let (kind, diverges) = {
+            let it = self.expr(iter)?;
+            let elem = it
+                .ty
+                .elem()
+                .ok_or_else(|| err("OMX-COMP-001", "for requires a list/array", s.span))?;
+            self.scopes.push(HashMap::new());
+            let local = self.add_local(name, elem, false);
+            self.loop_depth += 1;
+            // Body shares the loop scope (binding visible), nested decls ok.
+            let mut out = Vec::new();
+            let mut res = Ok(());
+            for st in body {
+                match self.stmt(st) {
+                    Ok((h, _)) => out.push(h),
+                    Err(e) => {
+                        res = Err(e);
+                        break;
+                    }
+                }
+            }
+            self.loop_depth -= 1;
+            self.scopes.pop();
+            res?;
+            (
+                HirStmtKind::For {
+                    local,
+                    iter: it,
+                    body: out,
+                },
+                false,
+            )
+        };
+        Ok((HirStmt { span: s.span, kind }, diverges))
+    }
+    #[inline(never)]
+    #[allow(unused_variables, unreachable_code)]
+    fn hir_stmt_7_stmtkind_match_scrut_arms(&mut self, s: &Stmt) -> Result<(HirStmt, bool)> {
+        let StmtKind::Match { scrut, arms } = &s.kind else {
+            unreachable!()
+        };
+        let (kind, diverges) = {
+            let sc = self.expr(scrut)?;
+            self.check_exhaustive(
+                &arms.iter().map(|a| &a.pattern).collect::<Vec<_>>(),
+                sc.ty,
+                s.span,
+            )?;
+            let mut harms = Vec::new();
+            let mut all_return = !arms.is_empty();
+            for a in arms {
+                self.scopes.push(HashMap::new());
+                let binding = self.pattern_binding(&a.pattern, sc.ty, a.span);
+                let r = match binding {
+                    Ok(b) => {
+                        let mut out = Vec::new();
+                        let mut ret = false;
+                        let mut res = Ok(());
+                        for st in &a.body {
+                            if ret {
+                                res = Err(err("OMX-COMP-001", "unreachable statement", st.span));
+                                break;
+                            }
+                            match self.stmt(st) {
+                                Ok((h, r)) => {
+                                    out.push(h);
+                                    ret = r;
+                                }
+                                Err(e) => {
+                                    res = Err(e);
+                                    break;
+                                }
+                            }
+                        }
+                        res.map(|_| (b, out, ret))
+                    }
+                    Err(e) => Err(e),
+                };
+                self.scopes.pop();
+                let (binding, body, ret) = r?;
+                all_return = all_return && ret;
+                harms.push(HirArm {
+                    pattern: a.pattern.clone(),
+                    binding,
+                    span: a.span,
+                    body,
+                });
+            }
+            (
+                HirStmtKind::Match {
+                    scrut: sc,
+                    arms: harms,
+                },
+                all_return,
+            )
+        };
+        Ok((HirStmt { span: s.span, kind }, diverges))
+    }
+    #[inline(never)]
+    #[allow(unused_variables, unreachable_code)]
+    fn hir_stmt_8_stmtkind_break(&mut self, s: &Stmt) -> Result<(HirStmt, bool)> {
+        let StmtKind::Break = &s.kind else {
+            unreachable!()
+        };
+        let (kind, diverges) = {
+            if self.loop_depth == 0 {
+                return Err(err("OMX-COMP-001", "break outside loop", s.span));
+            }
+            (HirStmtKind::Break, false)
+        };
+        Ok((HirStmt { span: s.span, kind }, diverges))
+    }
+    #[inline(never)]
+    #[allow(unused_variables, unreachable_code)]
+    fn hir_stmt_9_stmtkind_continue(&mut self, s: &Stmt) -> Result<(HirStmt, bool)> {
+        let StmtKind::Continue = &s.kind else {
+            unreachable!()
+        };
+        let (kind, diverges) = {
+            if self.loop_depth == 0 {
+                return Err(err("OMX-COMP-001", "continue outside loop", s.span));
+            }
+            (HirStmtKind::Continue, false)
+        };
+        Ok((HirStmt { span: s.span, kind }, diverges))
     }
     fn builtin(&mut self, name: &str, args: Vec<HirExpr>, span: Span) -> Result<HirExpr> {
         let spec = builtins::lookup(name)
@@ -594,195 +696,20 @@ impl Checker {
     fn expr(&mut self, e: &Expr) -> Result<HirExpr> {
         self.expr_expected(e, None)
     }
+    #[allow(unused_variables, unreachable_code)] // extracted-arm bindings
     fn expr_expected(&mut self, e: &Expr, expected: Option<Ty>) -> Result<HirExpr> {
         let (ty, kind) = match &e.kind {
-            ExprKind::Literal(v) => {
-                // Integer literals adapt to expected UInt/Float (non-negative).
-                match (v, expected) {
-                    (Value::Int(i), Some(Ty::UInt)) if *i >= 0 => {
-                        (Ty::UInt, HirExprKind::Literal(Value::UInt(*i as u64)))
-                    }
-                    (Value::Int(i), Some(Ty::Float)) => {
-                        (Ty::Float, HirExprKind::Literal(Value::Float(*i as f64)))
-                    }
-                    _ => (v.ty(), HirExprKind::Literal(v.clone())),
-                }
-            }
-            ExprKind::Name(name) => {
-                if name == "None" {
-                    let want = expected.ok_or_else(|| {
-                        err("OMX-COMP-001", "None needs a declared Option type", e.span)
-                    })?;
-                    let elem = want.option_elem().ok_or_else(|| {
-                        err("OMX-COMP-001", "None used where Option expected", e.span)
-                    })?;
-                    let suffix = match elem {
-                        Ty::Int => "int",
-                        Ty::String => "string",
-                        Ty::Float => "float",
-                        Ty::Bool => "bool",
-                        _ => unreachable!(),
-                    };
-                    return self.builtin(&format!("option_none_{suffix}"), vec![], e.span);
-                }
-                let id = self.lookup(name, e.span)?;
-                (self.locals[id].ty, HirExprKind::Local(id))
-            }
-            ExprKind::List(items) => {
-                let elem_expected = expected.and_then(|t| t.elem());
-                if items.is_empty() && elem_expected.is_none() {
-                    return Err(err(
-                        "OMX-COMP-001",
-                        "empty list needs a declared type, e.g. let xs: List<Int> = [];",
-                        e.span,
-                    ));
-                }
-                let mut h = Vec::new();
-                for it in items {
-                    h.push(self.expr_expected(it, elem_expected)?);
-                }
-                let elem = elem_expected.or_else(|| h.first().map(|x| x.ty)).unwrap();
-                for x in &h {
-                    self.expect(x.ty, elem, e.span)?;
-                }
-                let ty = match expected {
-                    Some(t @ Ty::ArrayInt(n)) => {
-                        if h.len() != n as usize {
-                            return Err(err(
-                                "OMX-COMP-001",
-                                format!(
-                                    "array literal has {} elements, type requires {n}",
-                                    h.len()
-                                ),
-                                e.span,
-                            ));
-                        }
-                        t
-                    }
-                    Some(t @ Ty::ArrayString(n)) => {
-                        if h.len() != n as usize {
-                            return Err(err(
-                                "OMX-COMP-001",
-                                format!(
-                                    "array literal has {} elements, type requires {n}",
-                                    h.len()
-                                ),
-                                e.span,
-                            ));
-                        }
-                        t
-                    }
-                    _ => match elem {
-                        Ty::Int => Ty::ListInt,
-                        Ty::String => Ty::ListString,
-                        Ty::Float => Ty::ListFloat,
-                        Ty::Bool => Ty::ListBool,
-                        _ => {
-                            return Err(err(
-                                "OMX-COMP-001",
-                                "list element type not supported in G4",
-                                e.span,
-                            ))
-                        }
-                    },
-                };
-                self.effects.insert("allocation");
-                self.effects.insert("mutation"); // lowering pushes elements
-                (ty, HirExprKind::List(h))
-            }
+            ExprKind::Literal(v) => return self.hir_expr_exprkind_literal_v(e, expected),
+            ExprKind::Name(name) => return self.hir_expr_exprkind_name_name(e, expected),
+            ExprKind::List(items) => return self.hir_expr_exprkind_list_items(e, expected),
             ExprKind::Index { base, index } => {
-                let b = self.expr(base)?;
-                let i = self.expr(index)?;
-                self.expect(i.ty, Ty::Int, e.span)?;
-                if b.ty == Ty::String {
-                    let call = self.builtin("str_get", vec![b, i], e.span)?;
-                    return Ok(call);
-                }
-                let elem = b.ty.elem().ok_or_else(|| {
-                    err(
-                        "OMX-COMP-001",
-                        "indexing requires list/array/String",
-                        e.span,
-                    )
-                })?;
-                let name = match elem {
-                    Ty::Int => "index_int",
-                    Ty::String => "index_string",
-                    Ty::Float => "index_float",
-                    Ty::Bool => "index_bool",
-                    _ => unreachable!(),
-                };
-                // Array stored as list internally; index builtin traps on bounds.
-                let b = if matches!(b.ty, Ty::ArrayInt(_)) {
-                    HirExpr {
-                        ty: Ty::ListInt,
-                        ..b
-                    }
-                } else if matches!(b.ty, Ty::ArrayString(_)) {
-                    HirExpr {
-                        ty: Ty::ListString,
-                        ..b
-                    }
-                } else {
-                    b
-                };
-                return self.builtin(name, vec![b, i], e.span);
+                return self.hir_expr_exprkind_index_base_index(e, expected)
             }
             ExprKind::Field { base, field } => {
-                let b = self.expr(base)?;
-                let Ty::Record(rid) = b.ty else {
-                    return Err(err("OMX-COMP-001", "field access on non-record", e.span));
-                };
-                let decl = self.structs[rid as usize].clone();
-                let (idx, fty) = decl
-                    .fields
-                    .iter()
-                    .enumerate()
-                    .find(|(_, f)| &f.0 == field)
-                    .map(|(i, f)| (i, f.1))
-                    .ok_or_else(|| err("OMX-COMP-001", format!("unknown field {field}"), e.span))?;
-                return Ok(HirExpr {
-                    ty: fty,
-                    span: e.span,
-                    kind: HirExprKind::Builtin {
-                        name: format!("field_get_{rid}_{idx}"),
-                        args: vec![b],
-                    },
-                });
+                return self.hir_expr_exprkind_field_base_field(e, expected)
             }
             ExprKind::RecordLit { name, fields } => {
-                let rid = self
-                    .structs
-                    .iter()
-                    .position(|d| &d.name == name)
-                    .ok_or_else(|| err("OMX-COMP-001", format!("unknown record {name}"), e.span))?
-                    as u16;
-                let decl = self.structs[rid as usize].clone();
-                if fields.len() != decl.fields.len() {
-                    return Err(err(
-                        "OMX-COMP-001",
-                        "record literal must provide every field exactly once",
-                        e.span,
-                    ));
-                }
-                let mut args = Vec::new();
-                for (fname, fty, _) in &decl.fields {
-                    let (_, fe) = fields.iter().find(|(n, _)| n == fname).ok_or_else(|| {
-                        err("OMX-COMP-001", format!("missing field {fname}"), e.span)
-                    })?;
-                    let h = self.expr_expected(fe, Some(*fty))?;
-                    self.expect(h.ty, *fty, e.span)?;
-                    args.push(h);
-                }
-                self.effects.insert("allocation");
-                return Ok(HirExpr {
-                    ty: Ty::Record(rid),
-                    span: e.span,
-                    kind: HirExprKind::Builtin {
-                        name: format!("record_make_{rid}"),
-                        args,
-                    },
-                });
+                return self.hir_expr_exprkind_recordlit_name_fields(e, expected)
             }
             ExprKind::EnumCtor {
                 enum_name,
@@ -830,270 +757,630 @@ impl Checker {
                 });
             }
             ExprKind::MatchExpr { scrut, arms } => {
-                let sc = self.expr(scrut)?;
-                self.check_exhaustive(
-                    &arms.iter().map(|a| &a.pattern).collect::<Vec<_>>(),
-                    sc.ty,
-                    e.span,
-                )?;
-                let mut harms = Vec::new();
-                let mut result_ty = expected;
-                for a in arms {
-                    self.scopes.push(HashMap::new());
-                    let r = self
-                        .pattern_binding(&a.pattern, sc.ty, a.span)
-                        .and_then(|b| {
-                            let h = self.expr_expected(&a.expr, result_ty)?;
-                            Ok((b, h))
-                        });
-                    self.scopes.pop();
-                    let (binding, h) = r?;
-                    match result_ty {
-                        None => result_ty = Some(h.ty),
-                        Some(t) => self.expect(h.ty, t, a.span)?,
-                    }
-                    harms.push(HirArmExpr {
-                        pattern: a.pattern.clone(),
-                        binding,
-                        span: a.span,
-                        expr: h,
-                    });
-                }
-                let ty =
-                    result_ty.ok_or_else(|| err("OMX-COMP-001", "match with no arms", e.span))?;
-                (
-                    ty,
-                    HirExprKind::Match {
-                        scrut: Box::new(sc),
-                        arms: harms,
-                    },
-                )
+                return self.hir_expr_exprkind_matchexpr_scrut_arms(e, expected)
             }
             ExprKind::Call { name, args } => {
-                // Constructors with expected-type inference.
-                if name == "Some" || name == "Ok" {
-                    if args.len() != 1 {
-                        return Err(err(
-                            "OMX-COMP-001",
-                            format!("{name} expects one argument"),
-                            e.span,
-                        ));
-                    }
-                    let elem_expected = expected.and_then(|t| {
-                        if name == "Some" {
-                            t.option_elem()
-                        } else {
-                            t.result_elem()
-                        }
-                    });
-                    let a = self.expr_expected(&args[0], elem_expected)?;
-                    let suffix = match a.ty {
-                        Ty::Int => "int",
-                        Ty::String => "string",
-                        Ty::Float => "float",
-                        Ty::Bool => "bool",
-                        _ => {
-                            return Err(err(
-                                "OMX-COMP-001",
-                                format!("{name} payload type not supported in G4"),
-                                e.span,
-                            ))
-                        }
-                    };
-                    if name == "Ok" && a.ty == Ty::Bool {
-                        return Err(err(
-                            "OMX-COMP-001",
-                            "Result<Bool,String> not supported in G4",
-                            e.span,
-                        ));
-                    }
-                    let bname = format!(
-                        "{}_{suffix}",
-                        if name == "Some" {
-                            "option_some"
-                        } else {
-                            "result_ok"
-                        }
-                    );
-                    return self.builtin(&bname, vec![a], e.span);
-                }
-                if name == "None" || name == "Err" {
-                    let want = expected.ok_or_else(|| {
-                        err(
-                            "OMX-COMP-001",
-                            format!("{name} needs a declared Option/Result type"),
-                            e.span,
-                        )
-                    })?;
-                    if name == "None" {
-                        if !args.is_empty() {
-                            return Err(err(
-                                "OMX-COMP-001",
-                                "None takes no arguments; write None, not None()",
-                                e.span,
-                            ));
-                        }
-                        let elem = want.option_elem().ok_or_else(|| {
-                            err("OMX-COMP-001", "None used where Option expected", e.span)
-                        })?;
-                        let suffix = match elem {
-                            Ty::Int => "int",
-                            Ty::String => "string",
-                            Ty::Float => "float",
-                            Ty::Bool => "bool",
-                            _ => unreachable!(),
-                        };
-                        return self.builtin(&format!("option_none_{suffix}"), vec![], e.span);
-                    }
-                    if args.len() != 1 {
-                        return Err(err(
-                            "OMX-COMP-001",
-                            "Err expects one String argument",
-                            e.span,
-                        ));
-                    }
-                    let elem = want.result_elem().ok_or_else(|| {
-                        err("OMX-COMP-001", "Err used where Result expected", e.span)
-                    })?;
-                    let a = self.expr(&args[0])?;
-                    self.expect(a.ty, Ty::String, e.span)?;
-                    let suffix = match elem {
-                        Ty::Int => "int",
-                        Ty::String => "string",
-                        Ty::Float => "float",
-                        _ => unreachable!(),
-                    };
-                    return self.builtin(&format!("result_err_{suffix}"), vec![a], e.span);
-                }
-                let mut hargs = Vec::new();
-                for a in args {
-                    hargs.push(self.expr(a)?);
-                }
-                if name == "print" {
-                    if hargs.len() != 1 || hargs[0].ty == Ty::Unit {
-                        return Err(err(
-                            "OMX-COMP-001",
-                            "print expects one non-Unit value",
-                            e.span,
-                        ));
-                    }
-                    self.effects.insert("output");
-                    (
-                        Ty::Unit,
-                        HirExprKind::Print(Box::new(hargs.into_iter().next().unwrap())),
-                    )
-                } else if let Some(spec) = builtins::lookup(name) {
-                    let _ = spec;
-                    return self.builtin(name, hargs, e.span);
-                } else if let Some(canon) =
-                    builtins::alias(name, &hargs.iter().map(|a| a.ty).collect::<Vec<_>>())
-                {
-                    return self.builtin(canon, hargs, e.span);
-                } else {
-                    let (params, result) = self.sigs.get(name).cloned().ok_or_else(|| {
-                        err("OMX-COMP-001", format!("unknown function {name}"), e.span)
-                    })?;
-                    if hargs.iter().map(|a| a.ty).collect::<Vec<_>>() != params {
-                        return Err(err(
-                            "OMX-COMP-001",
-                            format!("invalid arguments for {name}"),
-                            e.span,
-                        ));
-                    }
-                    (
-                        result,
-                        HirExprKind::Call {
-                            name: name.clone(),
-                            args: hargs,
-                        },
-                    )
-                }
+                return self.hir_expr_exprkind_call_name_args(e, expected)
             }
             ExprKind::Unary { op, expr } => {
-                let h = self.expr(expr)?;
-                let ty = match (*op, h.ty) {
-                    ("!", Ty::Bool) => Ty::Bool,
-                    ("-", Ty::Int) => Ty::Int,
-                    ("-", Ty::Float) => Ty::Float,
-                    _ => {
-                        return Err(err(
-                            "OMX-COMP-001",
-                            format!("unary {op} not supported for {}", h.ty.name()),
-                            e.span,
-                        ))
-                    }
-                };
-                (
-                    ty,
-                    HirExprKind::Unary {
-                        op,
-                        expr: Box::new(h),
-                    },
-                )
+                return self.hir_expr_exprkind_unary_op_expr(e, expected)
             }
             ExprKind::Binary { op, left, right } => {
-                let l = self.expr(left)?;
-                let r = self.expr(right)?;
-                self.expect(r.ty, l.ty, e.span)?;
-                let ty = match *op {
-                    "&&" | "||" => {
-                        self.expect(l.ty, Ty::Bool, e.span)?;
-                        Ty::Bool
+                return self.hir_expr_exprkind_binary_op_left_right(e, expected)
+            }
+        };
+        Ok(HirExpr {
+            ty,
+            span: e.span,
+            kind,
+        })
+    }
+    #[inline(never)]
+    #[allow(unused_variables, unreachable_code)]
+    fn hir_expr_exprkind_literal_v(&mut self, e: &Expr, expected: Option<Ty>) -> Result<HirExpr> {
+        let ExprKind::Literal(v) = &e.kind else {
+            unreachable!()
+        };
+        let (ty, kind) = {
+            // Integer literals adapt to expected UInt/Float (non-negative).
+            match (v, expected) {
+                (Value::Int(i), Some(Ty::UInt)) if *i >= 0 => {
+                    (Ty::UInt, HirExprKind::Literal(Value::UInt(*i as u64)))
+                }
+                (Value::Int(i), Some(Ty::Float)) => {
+                    (Ty::Float, HirExprKind::Literal(Value::Float(*i as f64)))
+                }
+                _ => (v.ty(), HirExprKind::Literal(v.clone())),
+            }
+        };
+        Ok(HirExpr {
+            ty,
+            span: e.span,
+            kind,
+        })
+    }
+    #[inline(never)]
+    #[allow(unused_variables, unreachable_code)]
+    fn hir_expr_exprkind_name_name(&mut self, e: &Expr, expected: Option<Ty>) -> Result<HirExpr> {
+        let ExprKind::Name(name) = &e.kind else {
+            unreachable!()
+        };
+        let (ty, kind) = {
+            if name == "None" {
+                let want = expected.ok_or_else(|| {
+                    err("OMX-COMP-001", "None needs a declared Option type", e.span)
+                })?;
+                let elem = want.option_elem().ok_or_else(|| {
+                    err("OMX-COMP-001", "None used where Option expected", e.span)
+                })?;
+                let suffix = match elem {
+                    Ty::Int => "int",
+                    Ty::String => "string",
+                    Ty::Float => "float",
+                    Ty::Bool => "bool",
+                    _ => unreachable!(),
+                };
+                return self.builtin(&format!("option_none_{suffix}"), vec![], e.span);
+            }
+            let id = self.lookup(name, e.span)?;
+            (self.locals[id].ty, HirExprKind::Local(id))
+        };
+        Ok(HirExpr {
+            ty,
+            span: e.span,
+            kind,
+        })
+    }
+    #[inline(never)]
+    #[allow(unused_variables, unreachable_code)]
+    fn hir_expr_exprkind_list_items(&mut self, e: &Expr, expected: Option<Ty>) -> Result<HirExpr> {
+        let ExprKind::List(items) = &e.kind else {
+            unreachable!()
+        };
+        let (ty, kind) = {
+            let elem_expected = expected.and_then(|t| t.elem());
+            if items.is_empty() && elem_expected.is_none() {
+                return Err(err(
+                    "OMX-COMP-001",
+                    "empty list needs a declared type, e.g. let xs: List<Int> = [];",
+                    e.span,
+                ));
+            }
+            let mut h = Vec::new();
+            for it in items {
+                h.push(self.expr_expected(it, elem_expected)?);
+            }
+            let elem = elem_expected.or_else(|| h.first().map(|x| x.ty)).unwrap();
+            for x in &h {
+                self.expect(x.ty, elem, e.span)?;
+            }
+            let ty = match expected {
+                Some(t @ Ty::ArrayInt(n)) => {
+                    if h.len() != n as usize {
+                        return Err(err(
+                            "OMX-COMP-001",
+                            format!("array literal has {} elements, type requires {n}", h.len()),
+                            e.span,
+                        ));
                     }
-                    "==" | "!=" => {
-                        if !matches!(l.ty, Ty::Int | Ty::UInt | Ty::Float | Ty::Bool | Ty::String) {
-                            return Err(err(
-                                "OMX-COMP-001",
-                                "equality supports Int/UInt/Float/Bool/String in G4",
-                                e.span,
-                            ));
-                        }
-                        Ty::Bool
+                    t
+                }
+                Some(t @ Ty::ArrayString(n)) => {
+                    if h.len() != n as usize {
+                        return Err(err(
+                            "OMX-COMP-001",
+                            format!("array literal has {} elements, type requires {n}", h.len()),
+                            e.span,
+                        ));
                     }
-                    "+" if l.ty == Ty::String => Ty::String,
-                    "<" | ">" | "<=" | ">=" => {
-                        if !matches!(l.ty, Ty::Int | Ty::UInt | Ty::Float | Ty::String) {
-                            return Err(err(
-                                "OMX-COMP-001",
-                                "comparison supports Int/UInt/Float/String",
-                                e.span,
-                            ));
-                        }
-                        Ty::Bool
-                    }
-                    "+" | "-" | "*" | "/" | "%" => {
-                        if !matches!(l.ty, Ty::Int | Ty::UInt | Ty::Float) {
-                            return Err(err(
-                                "OMX-COMP-001",
-                                "arithmetic supports Int/UInt/Float",
-                                e.span,
-                            ));
-                        }
-                        if *op == "%" && l.ty == Ty::Float {
-                            return Err(err("OMX-COMP-001", "% not supported for Float", e.span));
-                        }
-                        l.ty
-                    }
+                    t
+                }
+                _ => match elem {
+                    Ty::Int => Ty::ListInt,
+                    Ty::String => Ty::ListString,
+                    Ty::Float => Ty::ListFloat,
+                    Ty::Bool => Ty::ListBool,
                     _ => {
                         return Err(err(
                             "OMX-COMP-001",
-                            format!("unknown operator {op}"),
+                            "list element type not supported in G4",
                             e.span,
                         ))
                     }
+                },
+            };
+            self.effects.insert("allocation");
+            self.effects.insert("mutation"); // lowering pushes elements
+            (ty, HirExprKind::List(h))
+        };
+        Ok(HirExpr {
+            ty,
+            span: e.span,
+            kind,
+        })
+    }
+    #[inline(never)]
+    #[allow(unused_variables, unreachable_code)]
+    fn hir_expr_exprkind_index_base_index(
+        &mut self,
+        e: &Expr,
+        expected: Option<Ty>,
+    ) -> Result<HirExpr> {
+        let ExprKind::Index { base, index } = &e.kind else {
+            unreachable!()
+        };
+        let (ty, kind) = {
+            let b = self.expr(base)?;
+            let i = self.expr(index)?;
+            self.expect(i.ty, Ty::Int, e.span)?;
+            if b.ty == Ty::String {
+                let call = self.builtin("str_get", vec![b, i], e.span)?;
+                return Ok(call);
+            }
+            let elem = b.ty.elem().ok_or_else(|| {
+                err(
+                    "OMX-COMP-001",
+                    "indexing requires list/array/String",
+                    e.span,
+                )
+            })?;
+            let name = match elem {
+                Ty::Int => "index_int",
+                Ty::String => "index_string",
+                Ty::Float => "index_float",
+                Ty::Bool => "index_bool",
+                _ => unreachable!(),
+            };
+            // Array stored as list internally; index builtin traps on bounds.
+            let b = if matches!(b.ty, Ty::ArrayInt(_)) {
+                HirExpr {
+                    ty: Ty::ListInt,
+                    ..b
+                }
+            } else if matches!(b.ty, Ty::ArrayString(_)) {
+                HirExpr {
+                    ty: Ty::ListString,
+                    ..b
+                }
+            } else {
+                b
+            };
+            return self.builtin(name, vec![b, i], e.span);
+        };
+        Ok(HirExpr {
+            ty,
+            span: e.span,
+            kind,
+        })
+    }
+    #[inline(never)]
+    #[allow(unused_variables, unreachable_code)]
+    fn hir_expr_exprkind_field_base_field(
+        &mut self,
+        e: &Expr,
+        expected: Option<Ty>,
+    ) -> Result<HirExpr> {
+        let ExprKind::Field { base, field } = &e.kind else {
+            unreachable!()
+        };
+        let (ty, kind) = {
+            let b = self.expr(base)?;
+            let Ty::Record(rid) = b.ty else {
+                return Err(err("OMX-COMP-001", "field access on non-record", e.span));
+            };
+            let decl = self.structs[rid as usize].clone();
+            let (idx, fty) = decl
+                .fields
+                .iter()
+                .enumerate()
+                .find(|(_, f)| &f.0 == field)
+                .map(|(i, f)| (i, f.1))
+                .ok_or_else(|| err("OMX-COMP-001", format!("unknown field {field}"), e.span))?;
+            return Ok(HirExpr {
+                ty: fty,
+                span: e.span,
+                kind: HirExprKind::Builtin {
+                    name: format!("field_get_{rid}_{idx}"),
+                    args: vec![b],
+                },
+            });
+        };
+        Ok(HirExpr {
+            ty,
+            span: e.span,
+            kind,
+        })
+    }
+    #[inline(never)]
+    #[allow(unused_variables, unreachable_code)]
+    fn hir_expr_exprkind_recordlit_name_fields(
+        &mut self,
+        e: &Expr,
+        expected: Option<Ty>,
+    ) -> Result<HirExpr> {
+        let ExprKind::RecordLit { name, fields } = &e.kind else {
+            unreachable!()
+        };
+        let (ty, kind) = {
+            let rid = self
+                .structs
+                .iter()
+                .position(|d| &d.name == name)
+                .ok_or_else(|| err("OMX-COMP-001", format!("unknown record {name}"), e.span))?
+                as u16;
+            let decl = self.structs[rid as usize].clone();
+            if fields.len() != decl.fields.len() {
+                return Err(err(
+                    "OMX-COMP-001",
+                    "record literal must provide every field exactly once",
+                    e.span,
+                ));
+            }
+            let mut args = Vec::new();
+            for (fname, fty, _) in &decl.fields {
+                let (_, fe) = fields
+                    .iter()
+                    .find(|(n, _)| n == fname)
+                    .ok_or_else(|| err("OMX-COMP-001", format!("missing field {fname}"), e.span))?;
+                let h = self.expr_expected(fe, Some(*fty))?;
+                self.expect(h.ty, *fty, e.span)?;
+                args.push(h);
+            }
+            self.effects.insert("allocation");
+            return Ok(HirExpr {
+                ty: Ty::Record(rid),
+                span: e.span,
+                kind: HirExprKind::Builtin {
+                    name: format!("record_make_{rid}"),
+                    args,
+                },
+            });
+        };
+        Ok(HirExpr {
+            ty,
+            span: e.span,
+            kind,
+        })
+    }
+    #[inline(never)]
+    #[allow(unused_variables, unreachable_code)]
+    fn hir_expr_exprkind_matchexpr_scrut_arms(
+        &mut self,
+        e: &Expr,
+        expected: Option<Ty>,
+    ) -> Result<HirExpr> {
+        let ExprKind::MatchExpr { scrut, arms } = &e.kind else {
+            unreachable!()
+        };
+        let (ty, kind) = {
+            let sc = self.expr(scrut)?;
+            self.check_exhaustive(
+                &arms.iter().map(|a| &a.pattern).collect::<Vec<_>>(),
+                sc.ty,
+                e.span,
+            )?;
+            let mut harms = Vec::new();
+            let mut result_ty = expected;
+            for a in arms {
+                self.scopes.push(HashMap::new());
+                let r = self
+                    .pattern_binding(&a.pattern, sc.ty, a.span)
+                    .and_then(|b| {
+                        let h = self.expr_expected(&a.expr, result_ty)?;
+                        Ok((b, h))
+                    });
+                self.scopes.pop();
+                let (binding, h) = r?;
+                match result_ty {
+                    None => result_ty = Some(h.ty),
+                    Some(t) => self.expect(h.ty, t, a.span)?,
+                }
+                harms.push(HirArmExpr {
+                    pattern: a.pattern.clone(),
+                    binding,
+                    span: a.span,
+                    expr: h,
+                });
+            }
+            let ty = result_ty.ok_or_else(|| err("OMX-COMP-001", "match with no arms", e.span))?;
+            (
+                ty,
+                HirExprKind::Match {
+                    scrut: Box::new(sc),
+                    arms: harms,
+                },
+            )
+        };
+        Ok(HirExpr {
+            ty,
+            span: e.span,
+            kind,
+        })
+    }
+    #[inline(never)]
+    #[allow(unused_variables, unreachable_code)]
+    fn hir_ctor_call(
+        &mut self,
+        e: &Expr,
+        expected: Option<Ty>,
+        name: &str,
+        args: &[Expr],
+    ) -> Result<Option<HirExpr>> {
+        if name == "Some" || name == "Ok" {
+            if args.len() != 1 {
+                return Err(err(
+                    "OMX-COMP-001",
+                    format!("{name} expects one argument"),
+                    e.span,
+                ));
+            }
+            let elem_expected = expected.and_then(|t| {
+                if name == "Some" {
+                    t.option_elem()
+                } else {
+                    t.result_elem()
+                }
+            });
+            let a = self.expr_expected(&args[0], elem_expected)?;
+            let suffix = match a.ty {
+                Ty::Int => "int",
+                Ty::String => "string",
+                Ty::Float => "float",
+                Ty::Bool => "bool",
+                _ => {
+                    return Err(err(
+                        "OMX-COMP-001",
+                        format!("{name} payload type not supported in G4"),
+                        e.span,
+                    ));
+                }
+            };
+            if name == "Ok" && a.ty == Ty::Bool {
+                return Err(err(
+                    "OMX-COMP-001",
+                    "Result<Bool,String> not supported in G4",
+                    e.span,
+                ));
+            }
+            let bname = format!(
+                "{}_{suffix}",
+                if name == "Some" {
+                    "option_some"
+                } else {
+                    "result_ok"
+                }
+            );
+            return self.builtin(&bname, vec![a], e.span).map(Some);
+        }
+        if name == "None" || name == "Err" {
+            let want = expected.ok_or_else(|| {
+                err(
+                    "OMX-COMP-001",
+                    format!("{name} needs a declared Option/Result type"),
+                    e.span,
+                )
+            })?;
+            if name == "None" {
+                if !args.is_empty() {
+                    return Err(err(
+                        "OMX-COMP-001",
+                        "None takes no arguments; write None, not None()",
+                        e.span,
+                    ));
+                }
+                let elem = want.option_elem().ok_or_else(|| {
+                    err("OMX-COMP-001", "None used where Option expected", e.span)
+                })?;
+                let suffix = match elem {
+                    Ty::Int => "int",
+                    Ty::String => "string",
+                    Ty::Float => "float",
+                    Ty::Bool => "bool",
+                    _ => unreachable!(),
                 };
-                if *op == "+" && l.ty == Ty::String {
-                    self.effects.insert("allocation");
+                return self
+                    .builtin(&format!("option_none_{suffix}"), vec![], e.span)
+                    .map(Some);
+            }
+            if args.len() != 1 {
+                return Err(err(
+                    "OMX-COMP-001",
+                    "Err expects one String argument",
+                    e.span,
+                ));
+            }
+            let elem = want
+                .result_elem()
+                .ok_or_else(|| err("OMX-COMP-001", "Err used where Result expected", e.span))?;
+            let a = self.expr(&args[0])?;
+            self.expect(a.ty, Ty::String, e.span)?;
+            let suffix = match elem {
+                Ty::Int => "int",
+                Ty::String => "string",
+                Ty::Float => "float",
+                _ => unreachable!(),
+            };
+            return self
+                .builtin(&format!("result_err_{suffix}"), vec![a], e.span)
+                .map(Some);
+        }
+        Ok(None)
+    }
+    #[inline(never)]
+    #[allow(unused_variables, unreachable_code)]
+    fn hir_expr_exprkind_call_name_args(
+        &mut self,
+        e: &Expr,
+        expected: Option<Ty>,
+    ) -> Result<HirExpr> {
+        let ExprKind::Call { name, args } = &e.kind else {
+            unreachable!()
+        };
+        let (ty, kind) = {
+            // Constructors with expected-type inference.
+            if let Some(r) = self.hir_ctor_call(e, expected, name, args)? {
+                return Ok(r);
+            }
+            let mut hargs = Vec::new();
+            for a in args {
+                hargs.push(self.expr(a)?);
+            }
+            if name == "print" {
+                if hargs.len() != 1 || hargs[0].ty == Ty::Unit {
+                    return Err(err(
+                        "OMX-COMP-001",
+                        "print expects one non-Unit value",
+                        e.span,
+                    ));
+                }
+                self.effects.insert("output");
+                (
+                    Ty::Unit,
+                    HirExprKind::Print(Box::new(hargs.into_iter().next().unwrap())),
+                )
+            } else if let Some(spec) = builtins::lookup(name) {
+                let _ = spec;
+                return self.builtin(name, hargs, e.span);
+            } else if let Some(canon) =
+                builtins::alias(name, &hargs.iter().map(|a| a.ty).collect::<Vec<_>>())
+            {
+                return self.builtin(canon, hargs, e.span);
+            } else {
+                let (params, result) = self.sigs.get(name).cloned().ok_or_else(|| {
+                    err("OMX-COMP-001", format!("unknown function {name}"), e.span)
+                })?;
+                if hargs.iter().map(|a| a.ty).collect::<Vec<_>>() != params {
+                    return Err(err(
+                        "OMX-COMP-001",
+                        format!("invalid arguments for {name}"),
+                        e.span,
+                    ));
                 }
                 (
-                    ty,
-                    HirExprKind::Binary {
-                        op,
-                        left: Box::new(l),
-                        right: Box::new(r),
+                    result,
+                    HirExprKind::Call {
+                        name: name.clone(),
+                        args: hargs,
                     },
                 )
             }
+        };
+        Ok(HirExpr {
+            ty,
+            span: e.span,
+            kind,
+        })
+    }
+    #[inline(never)]
+    #[allow(unused_variables, unreachable_code)]
+    fn hir_expr_exprkind_unary_op_expr(
+        &mut self,
+        e: &Expr,
+        expected: Option<Ty>,
+    ) -> Result<HirExpr> {
+        let ExprKind::Unary { op, expr } = &e.kind else {
+            unreachable!()
+        };
+        let (ty, kind) = {
+            let h = self.expr(expr)?;
+            let ty = match (*op, h.ty) {
+                ("!", Ty::Bool) => Ty::Bool,
+                ("-", Ty::Int) => Ty::Int,
+                ("-", Ty::Float) => Ty::Float,
+                _ => {
+                    return Err(err(
+                        "OMX-COMP-001",
+                        format!("unary {op} not supported for {}", h.ty.name()),
+                        e.span,
+                    ))
+                }
+            };
+            (
+                ty,
+                HirExprKind::Unary {
+                    op,
+                    expr: Box::new(h),
+                },
+            )
+        };
+        Ok(HirExpr {
+            ty,
+            span: e.span,
+            kind,
+        })
+    }
+    #[inline(never)]
+    #[allow(unused_variables, unreachable_code)]
+    fn hir_expr_exprkind_binary_op_left_right(
+        &mut self,
+        e: &Expr,
+        expected: Option<Ty>,
+    ) -> Result<HirExpr> {
+        let ExprKind::Binary { op, left, right } = &e.kind else {
+            unreachable!()
+        };
+        let (ty, kind) = {
+            let l = self.expr(left)?;
+            let r = self.expr(right)?;
+            self.expect(r.ty, l.ty, e.span)?;
+            let ty = match *op {
+                "&&" | "||" => {
+                    self.expect(l.ty, Ty::Bool, e.span)?;
+                    Ty::Bool
+                }
+                "==" | "!=" => {
+                    if !matches!(l.ty, Ty::Int | Ty::UInt | Ty::Float | Ty::Bool | Ty::String) {
+                        return Err(err(
+                            "OMX-COMP-001",
+                            "equality supports Int/UInt/Float/Bool/String in G4",
+                            e.span,
+                        ));
+                    }
+                    Ty::Bool
+                }
+                "+" if l.ty == Ty::String => Ty::String,
+                "<" | ">" | "<=" | ">=" => {
+                    if !matches!(l.ty, Ty::Int | Ty::UInt | Ty::Float | Ty::String) {
+                        return Err(err(
+                            "OMX-COMP-001",
+                            "comparison supports Int/UInt/Float/String",
+                            e.span,
+                        ));
+                    }
+                    Ty::Bool
+                }
+                "+" | "-" | "*" | "/" | "%" => {
+                    if !matches!(l.ty, Ty::Int | Ty::UInt | Ty::Float) {
+                        return Err(err(
+                            "OMX-COMP-001",
+                            "arithmetic supports Int/UInt/Float",
+                            e.span,
+                        ));
+                    }
+                    if *op == "%" && l.ty == Ty::Float {
+                        return Err(err("OMX-COMP-001", "% not supported for Float", e.span));
+                    }
+                    l.ty
+                }
+                _ => {
+                    return Err(err(
+                        "OMX-COMP-001",
+                        format!("unknown operator {op}"),
+                        e.span,
+                    ))
+                }
+            };
+            if *op == "+" && l.ty == Ty::String {
+                self.effects.insert("allocation");
+            }
+            (
+                ty,
+                HirExprKind::Binary {
+                    op,
+                    left: Box::new(l),
+                    right: Box::new(r),
+                },
+            )
         };
         Ok(HirExpr {
             ty,
