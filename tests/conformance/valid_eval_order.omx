@@ -1,0 +1,2 @@
+fn side(v: Int) -> Int { print(v); return v; }
+fn main() { print(side(1) + side(2) * side(3)); }

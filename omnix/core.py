@@ -2,8 +2,13 @@
 from dataclasses import dataclass
 import json
 import re
+from .g1 import Limits, OmnixG1Error, check_source_limits, effect_summary
 
-class OmnixError(Exception): pass
+class OmnixError(Exception):
+    """Error with optional stable diagnostic (AGENT-01/03)."""
+    def __init__(self, message, diagnostic=None):
+        super().__init__(message)
+        self.diagnostic = diagnostic
 
 @dataclass(frozen=True)
 class Token:
@@ -277,9 +282,23 @@ class Runtime:
         if op=="*": return checked(l*r,t)
         return {"==":lambda:l==r,"!=":lambda:l!=r,"<":lambda:l<r,">":lambda:l>r,"<=":lambda:l<=r,">=":lambda:l>=r}[op]()
 
-def compile_source(source):
-    checker=Checker(Parser(source).program()); checker.check(); return checker.funcs
+def compile_source(source, limits=None):
+    """Check source under SEC-02/COMP-12 limits, then parse+check.
 
-def run(source, emit=print, steps=1_000_000):
-    funcs=compile_source(source)
+    Accepts str or UTF-8 bytes; invalid UTF-8/NUL/surrogates and limit
+    breaches raise OmnixError carrying a stable-code diagnostic.
+    """
+    try:
+        stats = check_source_limits(source, limits or Limits())
+    except OmnixG1Error as e:
+        raise OmnixError(str(e), diagnostic=e.diagnostic) from e
+    if isinstance(source, (bytes, bytearray)):
+        source = bytes(source).decode("utf-8")
+    checker=Checker(Parser(source).program()); checker.check()
+    checker.stats = stats
+    checker.effects = effect_summary(source)
+    return checker.funcs
+
+def run(source, emit=print, steps=1_000_000, limits=None):
+    funcs=compile_source(source, limits=limits)
     Runtime(funcs,emit,steps).call("main",[],funcs["main"].token)
