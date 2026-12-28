@@ -7,6 +7,7 @@ boundary-value programs, and seeded malformed mutations. Step-limit
 boundary counts are implementation-defined (see interp.rs) and excluded;
 trap codes (overflow/div-zero) must match exactly. Exit 1 on mismatch.
 """
+import os
 import re
 import subprocess
 import sys
@@ -14,7 +15,7 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-RUST = ROOT / "target" / "debug" / "omnix-rs"
+RUST = ROOT / "target" / "debug" / ("omnix-rs.exe" if os.name == "nt" else "omnix-rs")
 BOUNDARY_INTS = [0, 1, -1, 2, -2, 63, 64, 9223372036854775807,
                  -9223372036854775808, 3037000499, -3037000499]
 
@@ -64,8 +65,9 @@ def generated():
     return cases
 
 def run(cmd, path):
+    env = {**os.environ, "PYTHONIOENCODING": "utf-8"}
     r = subprocess.run(cmd + ["--json", str(path)], capture_output=True,
-                       text=True, encoding="utf-8", timeout=30)
+                       text=True, encoding="utf-8", timeout=30, env=env)
     code = None
     m = re.search(r'"code":\s*"(OMX-[A-Z]+-\d+)"', r.stderr)
     if m:
@@ -82,7 +84,7 @@ def main():
         cases.append((f"fuzz/{p.name}", p.read_bytes()))
     cases.append(("fibonacci", (ROOT / "examples/fibonacci.omx").read_bytes()))
     for i, src in enumerate(generated()):
-        cases.append((f"generated-{i}", src.encode()))
+        cases.append((f"generated-{i}", src.encode("utf-8")))
     failures = []
     with tempfile.TemporaryDirectory() as td:
         path = Path(td) / "case.omx"

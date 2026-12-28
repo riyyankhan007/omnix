@@ -2,7 +2,7 @@
 """PR-08 reproducible benchmark: Python oracle vs Rust MIR interpreter.
 NOT a native-performance claim (G3). Whole-process wall time, median of 7.
 Writes benchmarks/results.json with raw runs + environment."""
-import json, platform, statistics, subprocess, sys, tempfile, time
+import json, os, platform, statistics, subprocess, sys, tempfile, time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -34,7 +34,8 @@ def main():
         for name, (src, expected) in PROGRAMS.items():
             path = Path(td) / f"{name}.omx"; path.write_text(src, encoding="utf-8")
             py = timed([sys.executable, "-m", "omnix", "run"], path, expected)
-            rs = timed([str(ROOT / "target/release/omnix-rs"), "run"], path, expected)
+            exe = "omnix-rs.exe" if os.name == "nt" else "omnix-rs"
+            rs = timed([str(ROOT / "target/release" / exe), "run"], path, expected)
             results["programs"][name] = {
                 "python_ms_runs": py, "python_ms_median": statistics.median(py),
                 "rust_mir_ms_runs": rs, "rust_mir_ms_median": statistics.median(rs)}
