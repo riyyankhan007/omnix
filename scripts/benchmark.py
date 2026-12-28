@@ -19,7 +19,7 @@ def timed(cmd, path, expected):
     runs = []
     for _ in range(7):
         t = time.perf_counter()
-        r = subprocess.run(cmd + [str(path)], capture_output=True, text=True, timeout=120)
+        r = subprocess.run(cmd + [str(path)], capture_output=True, text=True, encoding="utf-8", timeout=120)
         runs.append((time.perf_counter() - t) * 1000)
         assert r.returncode == 0, r.stderr
         assert r.stdout == expected, f"wrong output {r.stdout!r} != {expected!r}"
@@ -32,7 +32,7 @@ def main():
                "programs": {}, "output_correctness": "asserted every run, both implementations"}
     with tempfile.TemporaryDirectory() as td:
         for name, (src, expected) in PROGRAMS.items():
-            path = Path(td) / f"{name}.omx"; path.write_text(src)
+            path = Path(td) / f"{name}.omx"; path.write_text(src, encoding="utf-8")
             py = timed([sys.executable, "-m", "omnix", "run"], path, expected)
             rs = timed([str(ROOT / "target/release/omnix-rs"), "run"], path, expected)
             results["programs"][name] = {
@@ -40,7 +40,7 @@ def main():
                 "rust_mir_ms_runs": rs, "rust_mir_ms_median": statistics.median(rs)}
             print(name, f"python={statistics.median(py):.1f}ms rust-mir={statistics.median(rs):.1f}ms")
     out = ROOT / "benchmarks/results.json"
-    out.write_text(json.dumps(results, indent=2) + "\n")
+    out.write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
     print("wrote", out)
 
 if __name__ == "__main__":

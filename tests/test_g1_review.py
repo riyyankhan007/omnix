@@ -248,7 +248,7 @@ class DiagnosticModeTests(unittest.TestCase):
 
     def cli(self, *args):
         return subprocess.run([sys.executable, "-m", "omnix", *args],
-                              cwd=ROOT, capture_output=True, text=True, timeout=30)
+                              cwd=ROOT, capture_output=True, text=True, encoding="utf-8", timeout=30)
 
     def test_all_compile_runtime_errors_have_diagnostics(self):
         for source in ("fn main(){ print(1/0); }", "fn main(){ print(nope); }",

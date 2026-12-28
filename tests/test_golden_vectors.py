@@ -32,7 +32,7 @@ def decode(v):
 
 class GoldenVectors(unittest.TestCase):
     def test_vectors(self):
-        data = json.loads(GOLDEN.read_text())
+        data = json.loads(GOLDEN.read_text(encoding="utf-8"))
         self.assertEqual(data["schema_version"], 2)
         self.assertGreaterEqual(len(data["cases"]), 7)
         for case in data["cases"]:

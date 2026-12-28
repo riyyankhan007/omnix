@@ -65,7 +65,7 @@ def generated():
 
 def run(cmd, path):
     r = subprocess.run(cmd + ["--json", str(path)], capture_output=True,
-                       text=True, timeout=30)
+                       text=True, encoding="utf-8", timeout=30)
     code = None
     m = re.search(r'"code":\s*"(OMX-[A-Z]+-\d+)"', r.stderr)
     if m:
