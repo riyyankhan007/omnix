@@ -142,7 +142,7 @@ fn hir_mir_dumps_typed() {
     let (hir, mir) = compile("fn main(){let x:Int=1+2;print(x);} ", &Limits::default()).unwrap();
     assert!(omnix_compiler::hir::dump_hir(&hir).contains("Int"));
     let dump = omnix_compiler::mir::dump_mir(&mir);
-    assert!(dump.contains("mir version 1") && dump.contains("bb0"));
+    assert!(dump.contains("mir version 2") && dump.contains("bb0"));
 }
 #[test]
 fn verifier_rejects_malformed_ir() {

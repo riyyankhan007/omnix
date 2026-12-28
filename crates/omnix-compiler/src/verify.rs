@@ -51,7 +51,12 @@ pub fn verify(p: &MirProgram) -> Result<()> {
         if f.name.is_empty() || f.name == "print" {
             return Err(err(format!("invalid function name {}", f.name), f.span));
         }
-        if f.effects.iter().any(|e| *e != "output") {
+        if f.effects.iter().any(|e| {
+            !matches!(
+                *e,
+                "output" | "input" | "filesystem" | "environment" | "allocation" | "mutation"
+            )
+        }) {
             return Err(err("unknown effect in summary", f.span));
         }
         if f.locals.len() > 1_000_000 || f.blocks.len() > 1_000_000 {
@@ -325,10 +330,16 @@ fn verify_fn(
                 InstrKind::Unary { op, expr } => {
                     check_use(*expr, bi, ii, ins.span)?;
                     let t = ty_of(*expr, ins.span)?;
-                    let want = match *op {
-                        "!" => Ty::Bool,
-                        "-" => Ty::Int,
-                        _ => return Err(err(format!("unknown unary op {op}"), ins.span)),
+                    let want = match (*op, t) {
+                        ("!", Ty::Bool) => Ty::Bool,
+                        ("-", Ty::Int) => Ty::Int,
+                        ("-", Ty::Float) => Ty::Float,
+                        _ => {
+                            return Err(err(
+                                format!("unknown unary op {op} for {}", t.name()),
+                                ins.span,
+                            ))
+                        }
                     };
                     if t != want {
                         return Err(err("unary operand type mismatch", ins.span));
@@ -350,23 +361,26 @@ fn verify_fn(
                             Ty::Bool
                         }
                         "==" | "!=" => {
-                            if l == Ty::Unit {
-                                return Err(err("Unit compared", ins.span));
+                            if !matches!(l, Ty::Int | Ty::UInt | Ty::Float | Ty::Bool | Ty::String)
+                            {
+                                return Err(err("equality operand type unsupported", ins.span));
                             }
                             Ty::Bool
                         }
                         "+" if l == Ty::String => Ty::String,
                         "<" | ">" | "<=" | ">=" => {
-                            if l != Ty::Int {
-                                return Err(err("comparison operand not Int", ins.span));
+                            if !matches!(l, Ty::Int | Ty::UInt | Ty::Float | Ty::String) {
+                                return Err(err("comparison operand type unsupported", ins.span));
                             }
                             Ty::Bool
                         }
                         "+" | "-" | "*" | "/" | "%" => {
-                            if l != Ty::Int {
-                                return Err(err("arithmetic operand not Int", ins.span));
+                            if !matches!(l, Ty::Int | Ty::UInt | Ty::Float)
+                                || (*op == "%" && l == Ty::Float)
+                            {
+                                return Err(err("arithmetic operand type unsupported", ins.span));
                             }
-                            Ty::Int
+                            l
                         }
                         _ => return Err(err(format!("unknown binary op {op}"), ins.span)),
                     })
@@ -391,6 +405,46 @@ fn verify_fn(
                     }
                     Some(*result)
                 }
+                InstrKind::Builtin { name, args } => {
+                    for a in args {
+                        check_use(*a, bi, ii, ins.span)?;
+                    }
+                    let (params, result, effect) = if let Some(spec) = crate::builtins::lookup(name)
+                    {
+                        (spec.params.to_vec(), spec.result, spec.effect)
+                    } else if let Some(d) =
+                        crate::builtins::dynamic_signature(name, &p.structs, &p.enums)
+                    {
+                        d
+                    } else {
+                        return Err(err(format!("unknown builtin {name}"), ins.span));
+                    };
+                    if args.len() != params.len()
+                        || args.iter().zip(&params).any(|(a, t)| {
+                            let at = ty_of(*a, ins.span).ok();
+                            // Array locals are list-backed for index/len builtins.
+                            !(at == Some(*t)
+                                || (at.map(|x| matches!(x, Ty::ArrayInt(_))).unwrap_or(false)
+                                    && *t == Ty::ListInt)
+                                || (at.map(|x| matches!(x, Ty::ArrayString(_))).unwrap_or(false)
+                                    && *t == Ty::ListString))
+                        })
+                    {
+                        return Err(err(
+                            format!("builtin argument mismatch for {name}"),
+                            ins.span,
+                        ));
+                    }
+                    if let Some(e) = effect {
+                        if !f.effects.contains(e) {
+                            return Err(err(
+                                format!("function has {e} effect not in summary"),
+                                ins.span,
+                            ));
+                        }
+                    }
+                    Some(result)
+                }
                 InstrKind::Print(a) => {
                     check_use(*a, bi, ii, ins.span)?;
                     if ty_of(*a, ins.span)? == Ty::Unit {
@@ -401,7 +455,15 @@ fn verify_fn(
                 }
             };
             match (dest_ty, instr_ty) {
-                (Some(d), Some(t)) if d != t => return Err(err("dest type mismatch", ins.span)),
+                (Some(d), Some(t))
+                    if d != t
+                        && !(matches!(d, Ty::ArrayInt(_)) && t == Ty::ListInt)
+                        && !(matches!(d, Ty::ArrayString(_)) && t == Ty::ListString)
+                        && !(matches!(t, Ty::ArrayInt(_)) && d == Ty::ListInt)
+                        && !(matches!(t, Ty::ArrayString(_)) && d == Ty::ListString) =>
+                {
+                    return Err(err("dest type mismatch", ins.span))
+                }
                 (None, Some(_)) => return Err(err("value instruction without dest", ins.span)),
                 (Some(_), None) => return Err(err("void instruction with dest", ins.span)),
                 _ => {}

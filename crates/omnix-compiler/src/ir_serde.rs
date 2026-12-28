@@ -45,12 +45,33 @@ impl W {
         self.usize(s.byte_offset);
     }
     fn ty(&mut self, t: Ty) {
-        self.u8(match t {
-            Ty::Int => 0,
-            Ty::Bool => 1,
-            Ty::String => 2,
-            Ty::Unit => 3,
-        });
+        let (tag, param) = match t {
+            Ty::Int => (0, 0),
+            Ty::Bool => (1, 0),
+            Ty::String => (2, 0),
+            Ty::Unit => (3, 0),
+            Ty::UInt => (4, 0),
+            Ty::Float => (5, 0),
+            Ty::ListInt => (6, 0),
+            Ty::ListString => (7, 0),
+            Ty::ListFloat => (8, 0),
+            Ty::ListBool => (9, 0),
+            Ty::ArrayInt(n) => (10, n),
+            Ty::ArrayString(n) => (11, n),
+            Ty::MapStringInt => (12, 0),
+            Ty::MapStringString => (13, 0),
+            Ty::OptionInt => (14, 0),
+            Ty::OptionString => (15, 0),
+            Ty::OptionFloat => (16, 0),
+            Ty::OptionBool => (17, 0),
+            Ty::ResultInt => (18, 0),
+            Ty::ResultString => (19, 0),
+            Ty::ResultFloat => (20, 0),
+            Ty::Record(id) => (21, id),
+            Ty::Enum(id) => (22, id),
+        };
+        self.u8(tag);
+        self.u32(param as u32);
     }
     fn value(&mut self, v: &Value) {
         match v {
@@ -67,6 +88,15 @@ impl W {
                 self.str(s);
             }
             Value::Unit => self.u8(3),
+            Value::UInt(v) => {
+                self.u8(4);
+                self.u64(*v);
+            }
+            Value::Float(v) => {
+                self.u8(5);
+                self.u64(v.to_bits());
+            }
+            _ => self.u8(255), // heap consts never occur in MIR; deserialize rejects
         }
     }
     fn opt_usize(&mut self, v: Option<usize>) {
@@ -145,6 +175,14 @@ pub fn serialize(p: &MirProgram) -> Result<Vec<u8>> {
                         w.u8(5);
                         w.usize(*x);
                     }
+                    InstrKind::Builtin { name, args } => {
+                        w.u8(6);
+                        w.str(name);
+                        w.usize(args.len());
+                        for a in args {
+                            w.usize(*a);
+                        }
+                    }
                 }
             }
             match &b.term {
@@ -165,6 +203,34 @@ pub fn serialize(p: &MirProgram) -> Result<Vec<u8>> {
                 }
                 Some(Terminator::Unreachable) => w.u8(4),
             }
+        }
+    }
+    w.usize(p.structs.len());
+    for d in &p.structs {
+        w.str(&d.name);
+        w.span(d.span);
+        w.usize(d.fields.len());
+        for (n, t, sp) in &d.fields {
+            w.str(n);
+            w.ty(*t);
+            w.span(*sp);
+        }
+    }
+    w.usize(p.enums.len());
+    for d in &p.enums {
+        w.str(&d.name);
+        w.span(d.span);
+        w.usize(d.variants.len());
+        for (n, t, sp) in &d.variants {
+            w.str(n);
+            match t {
+                None => w.u8(0),
+                Some(t) => {
+                    w.u8(1);
+                    w.ty(*t);
+                }
+            }
+            w.span(*sp);
         }
     }
     if w.0.len() > MAX_IR_BYTES {
@@ -220,11 +286,35 @@ impl<'a> R<'a> {
         Ok(Span::new(self.u32()?, self.u32()?, self.usize()?))
     }
     fn ty(&mut self) -> Result<Ty> {
-        Ok(match self.u8()? {
+        let tag = self.u8()?;
+        let param = self.u32()?;
+        if param > 100_000 {
+            return Err(err("type parameter out of range in IR"));
+        }
+        Ok(match tag {
             0 => Ty::Int,
             1 => Ty::Bool,
             2 => Ty::String,
             3 => Ty::Unit,
+            4 => Ty::UInt,
+            5 => Ty::Float,
+            6 => Ty::ListInt,
+            7 => Ty::ListString,
+            8 => Ty::ListFloat,
+            9 => Ty::ListBool,
+            10 => Ty::ArrayInt(param as u16),
+            11 => Ty::ArrayString(param as u16),
+            12 => Ty::MapStringInt,
+            13 => Ty::MapStringString,
+            14 => Ty::OptionInt,
+            15 => Ty::OptionString,
+            16 => Ty::OptionFloat,
+            17 => Ty::OptionBool,
+            18 => Ty::ResultInt,
+            19 => Ty::ResultString,
+            20 => Ty::ResultFloat,
+            21 => Ty::Record(param as u16),
+            22 => Ty::Enum(param as u16),
             _ => return Err(err("invalid type tag in IR")),
         })
     }
@@ -234,6 +324,10 @@ impl<'a> R<'a> {
             1 => Value::Bool(self.bool()?),
             2 => Value::String(self.str()?),
             3 => Value::Unit,
+            4 => Value::UInt(u64::from_be_bytes(self.take(8)?.try_into().unwrap())),
+            5 => Value::Float(f64::from_bits(u64::from_be_bytes(
+                self.take(8)?.try_into().unwrap(),
+            ))),
             _ => return Err(err("invalid value tag in IR")),
         })
     }
@@ -297,6 +391,21 @@ pub fn deserialize(bytes: &[u8]) -> Result<MirProgram> {
                 "output" => {
                     effects.insert("output");
                 }
+                "input" => {
+                    effects.insert("input");
+                }
+                "filesystem" => {
+                    effects.insert("filesystem");
+                }
+                "environment" => {
+                    effects.insert("environment");
+                }
+                "allocation" => {
+                    effects.insert("allocation");
+                }
+                "mutation" => {
+                    effects.insert("mutation");
+                }
                 other => return Err(err(format!("unknown effect in IR: {other}"))),
             }
         }
@@ -348,6 +457,15 @@ pub fn deserialize(bytes: &[u8]) -> Result<MirProgram> {
                         InstrKind::Call { name, args }
                     }
                     5 => InstrKind::Print(r.usize()?),
+                    6 => {
+                        let name = r.str()?;
+                        let nargs = r.usize_cap(MAX_ARGS, "builtin arg")?;
+                        let mut args = Vec::new();
+                        for _ in 0..nargs {
+                            args.push(r.usize()?);
+                        }
+                        InstrKind::Builtin { name, args }
+                    }
                     _ => return Err(err("invalid instruction tag in IR")),
                 };
                 instrs.push(Instr {
@@ -384,10 +502,49 @@ pub fn deserialize(bytes: &[u8]) -> Result<MirProgram> {
             effects,
         });
     }
+    let nstructs = r.usize_cap(10_000, "struct")?;
+    let mut structs = Vec::new();
+    for _ in 0..nstructs {
+        let name = r.str()?;
+        let span = r.span()?;
+        let nf = r.usize_cap(64, "field")?;
+        let mut fields = Vec::new();
+        for _ in 0..nf {
+            fields.push((r.str()?, r.ty()?, r.span()?));
+        }
+        structs.push(crate::syntax::StructDecl { name, span, fields });
+    }
+    let nenums = r.usize_cap(10_000, "enum")?;
+    let mut enums = Vec::new();
+    for _ in 0..nenums {
+        let name = r.str()?;
+        let span = r.span()?;
+        let nv = r.usize_cap(256, "variant")?;
+        let mut variants = Vec::new();
+        for _ in 0..nv {
+            let n = r.str()?;
+            let t = match r.u8()? {
+                0 => None,
+                1 => Some(r.ty()?),
+                _ => return Err(err("invalid variant payload tag")),
+            };
+            variants.push((n, t, r.span()?));
+        }
+        enums.push(crate::syntax::EnumDecl {
+            name,
+            span,
+            variants,
+        });
+    }
     if r.i != bytes.len() {
         return Err(err("trailing bytes after IR"));
     }
-    let prog = MirProgram { version, functions };
+    let prog = MirProgram {
+        version,
+        functions,
+        structs,
+        enums,
+    };
     // Deserialized IR is untrusted: full verification before use.
     crate::verify::verify(&prog)?;
     Ok(prog)

@@ -1,0 +1,39 @@
+# ADR 0003 — G4 memory model: program arena with reference semantics
+
+Status: implemented in G4 candidate, founder review pending.
+Date: 28 Dec 2026.
+
+## Decision
+
+Heap values (String, List, Map, Option, Result, Record, Enum) are
+arena-allocated. Safe Omnix code has no manual free, no pointers, no
+null. Collections/records are reference types: assignment aliases, and
+mutation through one alias is observable through another (documented
+semantics, tested). List/Map growth updates a holder cell so aliases
+never observe a stale buffer. All arena blocks are freed at normal
+program exit (native: atexit registry; interpreters: host GC).
+
+## Alternatives evaluated
+
+| Model | Safety | Overhead | Predictability | AI/dev usability | Concurrency | Verdict |
+|---|---|---|---|---|---|---|
+| Rust-style ownership/borrowing | Excellent | Zero | High | Hard; large checker | Excellent | Deferred: needs lifetime design + generics maturity (G5 revisit) |
+| Tracing GC (Go-style) | Excellent | Runtime + pauses | Medium | Easy | Good | Rejected for G4: mandatory managed runtime conflicts PR-04 footprint |
+| Reference counting | Good (cycles leak) | Per-op atomic/non-atomic counts | High | Easy | Cycle/thread complexity | Rejected: cycles + count overhead, still leaks |
+| Arena/region (chosen) | No UAF/double-free by construction | Allocation only | High | Easy | Single-threaded G4; arena per task later | **Chosen for G4** |
+| Hybrid arena + ownership | Excellent | Low | High | Medium | Good | Target evolution G5 |
+
+## Guarantees (supported safe subset)
+
+No use-after-free, no double-free, no unchecked out-of-bounds (index
+traps OMX-RUNTIME-004; get returns Option), no uninitialized reads
+(verifier dominance), no null dereference (Option instead), defined
+lifetimes (program duration), checked arithmetic, allocation failure
+traps OMX-RUNTIME-005 (native) rather than UB.
+
+## Limitations (honest)
+
+Unreachable objects are retained until exit: long-running programs that
+allocate unboundedly will grow. This is disqualifying for long-running
+services and is the primary G5 memory work (ownership or scoped arenas).
+No finalizers, no weak references, no cycle collection needed (no free).

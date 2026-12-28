@@ -9,7 +9,8 @@
 //! Native has no step limit by default (development safeguard in the
 //! interpreters, not a sandbox; documented deviation in docs/G3.md).
 use cranelift_codegen::ir::{
-    condcodes::IntCC, types, AbiParam, InstBuilder, TrapCode, UserFuncName,
+    condcodes::{FloatCC, IntCC},
+    types, AbiParam, InstBuilder, TrapCode, UserFuncName,
 };
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
@@ -40,11 +41,13 @@ struct Backend {
     ptr: types::Type,
     funcs: HashMap<String, FuncId>,
     trap: FuncId,
-    print_i64: FuncId,
-    print_bool: FuncId,
-    print_string: FuncId,
     concat: FuncId,
     string_eq: FuncId,
+    print_typed: FuncId,
+    init_args: FuncId,
+    builtins: HashMap<String, FuncId>,
+    structs: Vec<omnix_compiler::syntax::StructDecl>,
+    enums: Vec<omnix_compiler::syntax::EnumDecl>,
     depth: DataId,
     literals: HashMap<String, DataId>,
     limits: Limits,
@@ -53,10 +56,10 @@ struct Backend {
 impl Backend {
     fn clif_ty(&self, ty: Ty) -> types::Type {
         match ty {
-            Ty::Int => types::I64,
-            Ty::Bool => types::I8,
-            Ty::String => self.ptr,
-            Ty::Unit => types::I8, // dummy; Unit never observable
+            Ty::Int | Ty::UInt => types::I64,
+            Ty::Float => types::F64,
+            Ty::Bool | Ty::Unit => types::I8,
+            _ => self.ptr, // heap types
         }
     }
     fn sig(&self, params: &[Ty], result: Ty) -> cranelift_codegen::ir::Signature {
@@ -107,6 +110,55 @@ impl Backend {
         Ok(id)
     }
 
+    fn kind_code(ty: Ty) -> i64 {
+        match ty {
+            Ty::Int => 0,
+            Ty::UInt => 1,
+            Ty::Float => 2,
+            Ty::Bool => 3,
+            Ty::String => 4,
+            Ty::ListInt | Ty::ArrayInt(_) => 5,
+            Ty::ListString | Ty::ArrayString(_) => 6,
+            Ty::ListFloat => 7,
+            Ty::ListBool => 8,
+            Ty::MapStringInt => 9,
+            Ty::MapStringString => 10,
+            t if t.option_elem().is_some() => 11,
+            t if t.result_elem().is_some() => 12,
+            Ty::Record(_) => 13,
+            Ty::Enum(_) => 14,
+            Ty::Unit => 0,
+            _ => 0,
+        }
+    }
+    fn to_bits(
+        &self,
+        b: &mut FunctionBuilder,
+        v: cranelift_codegen::ir::Value,
+        ty: Ty,
+    ) -> cranelift_codegen::ir::Value {
+        match ty {
+            Ty::Float => b
+                .ins()
+                .bitcast(types::I64, cranelift_codegen::ir::MemFlagsData::new(), v),
+            Ty::Bool | Ty::Unit => b.ins().uextend(types::I64, v),
+            _ => v,
+        }
+    }
+    fn unbox_bits(
+        &self,
+        b: &mut FunctionBuilder,
+        v: cranelift_codegen::ir::Value,
+        ty: Ty,
+    ) -> cranelift_codegen::ir::Value {
+        match ty {
+            Ty::Float => b
+                .ins()
+                .bitcast(types::F64, cranelift_codegen::ir::MemFlagsData::new(), v),
+            Ty::Bool | Ty::Unit => b.ins().ireduce(types::I8, v),
+            _ => v,
+        }
+    }
     fn define(&mut self, f: &MirFunction) -> Result<()> {
         let param_tys: Vec<Ty> = f.params.iter().map(|&i| f.locals[i].ty).collect();
         let sig = self.sig(&param_tys, f.result);
@@ -117,16 +169,20 @@ impl Backend {
         // Resolve imports/callees/data before builder borrows ctx.func.
         let refs = Refs {
             trap: self.module.declare_func_in_func(self.trap, &mut ctx.func),
-            print_i64: self
-                .module
-                .declare_func_in_func(self.print_i64, &mut ctx.func),
-            print_bool: self
-                .module
-                .declare_func_in_func(self.print_bool, &mut ctx.func),
-            print_string: self
-                .module
-                .declare_func_in_func(self.print_string, &mut ctx.func),
             concat: self.module.declare_func_in_func(self.concat, &mut ctx.func),
+            print_typed: self
+                .module
+                .declare_func_in_func(self.print_typed, &mut ctx.func),
+            builtins: self
+                .builtins
+                .iter()
+                .map(|(n, id)| {
+                    (
+                        n.clone(),
+                        self.module.declare_func_in_func(*id, &mut ctx.func),
+                    )
+                })
+                .collect(),
             string_eq: self
                 .module
                 .declare_func_in_func(self.string_eq, &mut ctx.func),
@@ -198,7 +254,7 @@ impl Backend {
                     Terminator::Unreachable => {
                         // Verified unreachable; trap defensively, never UB.
                         self.trap_call(&mut b, &refs, 0, block.span);
-                        b.ins().trap(TrapCode::user(0).unwrap());
+                        b.ins().trap(TrapCode::user(1).unwrap());
                     }
                 }
             }
@@ -303,6 +359,8 @@ impl Backend {
             InstrKind::Const(v) => {
                 let val = match v {
                     Value::Int(i) => b.ins().iconst(types::I64, *i),
+                    Value::UInt(i) => b.ins().iconst(types::I64, *i as i64),
+                    Value::Float(v) => b.ins().f64const(*v),
                     Value::Bool(x) => b.ins().iconst(types::I8, i64::from(*x)),
                     Value::Unit => b.ins().iconst(types::I8, 0),
                     Value::String(s) => {
@@ -312,6 +370,7 @@ impl Backend {
                             .ok_or_else(|| err("unregistered string literal"))?;
                         b.ins().symbol_value(self.ptr, *gv)
                     }
+                    _ => return Err(err("heap constant in MIR")),
                 };
                 def(b, val);
             }
@@ -320,14 +379,24 @@ impl Backend {
                 def(b, v);
             }
             InstrKind::Print(src) => {
+                let ty = f.locals[*src].ty;
+                if ty == Ty::Unit {
+                    return Err(err("print(Unit) in MIR"));
+                }
                 let v = b.use_var(vars[*src]);
-                let callee = match f.locals[*src].ty {
-                    Ty::Int => r.print_i64,
-                    Ty::Bool => r.print_bool,
-                    Ty::String => r.print_string,
-                    Ty::Unit => return Err(err("print(Unit) in MIR")),
-                };
-                b.ins().call(callee, &[v]);
+                let bits = self.to_bits(b, v, ty);
+                let kind = b.ins().iconst(types::I64, Self::kind_code(ty));
+                b.ins().call(r.print_typed, &[bits, kind]);
+            }
+            InstrKind::Builtin { name, args } => {
+                let dest_ty = ins.dest.map(|d| f.locals[d].ty).unwrap_or(Ty::Unit);
+                let arg_tys: Vec<Ty> = args.iter().map(|a| f.locals[*a].ty).collect();
+                let vals: Vec<_> = args.iter().map(|a| b.use_var(vars[*a])).collect();
+                let line = b.ins().iconst(types::I64, ins.span.line as i64);
+                let col = b.ins().iconst(types::I64, ins.span.column as i64);
+                let out =
+                    self.emit_builtin(b, r, name, &vals, &arg_tys, dest_ty, line, col, ins.span)?;
+                def(b, out);
             }
             InstrKind::Call { name, args } => {
                 let vals: Vec<_> = args.iter().map(|a| b.use_var(vars[*a])).collect();
@@ -351,6 +420,7 @@ impl Backend {
                         let one = b.ins().iconst(types::I8, 1);
                         b.ins().bxor(v, one)
                     }
+                    "-" if f.locals[*expr].ty == Ty::Float => b.ins().fneg(v),
                     "-" => {
                         let zero = b.ins().iconst(types::I64, 0);
                         let (res, ovf) = b.ins().ssub_overflow(zero, v);
@@ -384,6 +454,75 @@ impl Backend {
                             let one = b.ins().iconst(types::I8, 1);
                             b.ins().bxor(eq, one)
                         }
+                    }
+                    ("+", Ty::Float) => b.ins().fadd(l, rv),
+                    ("-", Ty::Float) => b.ins().fsub(l, rv),
+                    ("*", Ty::Float) => b.ins().fmul(l, rv),
+                    ("/", Ty::Float) => b.ins().fdiv(l, rv),
+                    ("<", Ty::Float)
+                    | (">", Ty::Float)
+                    | ("<=", Ty::Float)
+                    | (">=", Ty::Float)
+                    | ("==", Ty::Float)
+                    | ("!=", Ty::Float) => {
+                        let cc = match *op {
+                            "<" => FloatCC::LessThan,
+                            ">" => FloatCC::GreaterThan,
+                            "<=" => FloatCC::LessThanOrEqual,
+                            ">=" => FloatCC::GreaterThanOrEqual,
+                            "==" => FloatCC::Equal,
+                            _ => FloatCC::NotEqual,
+                        };
+                        b.ins().fcmp(cc, l, rv)
+                    }
+                    ("+", Ty::UInt) | ("-", Ty::UInt) | ("*", Ty::UInt) => {
+                        let (res, ovf) = match *op {
+                            "+" => b.ins().uadd_overflow(l, rv),
+                            "-" => b.ins().usub_overflow(l, rv),
+                            _ => b.ins().umul_overflow(l, rv),
+                        };
+                        self.trap_if(b, r, ovf, 1, ins.span);
+                        res
+                    }
+                    ("/", Ty::UInt) | ("%", Ty::UInt) => {
+                        let zero = b.ins().iconst(types::I64, 0);
+                        let is_zero = b.ins().icmp(IntCC::Equal, rv, zero);
+                        self.trap_if(b, r, is_zero, 2, ins.span);
+                        if *op == "/" {
+                            b.ins().udiv(l, rv)
+                        } else {
+                            b.ins().urem(l, rv)
+                        }
+                    }
+                    ("<", Ty::UInt) | (">", Ty::UInt) | ("<=", Ty::UInt) | (">=", Ty::UInt) => {
+                        let cc = match *op {
+                            "<" => IntCC::UnsignedLessThan,
+                            ">" => IntCC::UnsignedGreaterThan,
+                            "<=" => IntCC::UnsignedLessThanOrEqual,
+                            _ => IntCC::UnsignedGreaterThanOrEqual,
+                        };
+                        b.ins().icmp(cc, l, rv)
+                    }
+                    ("<", Ty::String)
+                    | (">", Ty::String)
+                    | ("<=", Ty::String)
+                    | (">=", Ty::String) => {
+                        let callee = r
+                            .builtins
+                            .get("omnix_b_str_cmp")
+                            .ok_or_else(|| err("str_cmp not imported"))?;
+                        let line = b.ins().iconst(types::I64, ins.span.line as i64);
+                        let col = b.ins().iconst(types::I64, ins.span.column as i64);
+                        let call = b.ins().call(*callee, &[l, rv, line, col]);
+                        let cmp = b.inst_results(call)[0];
+                        let zero = b.ins().iconst(types::I64, 0);
+                        let cc = match *op {
+                            "<" => IntCC::SignedLessThan,
+                            ">" => IntCC::SignedGreaterThan,
+                            "<=" => IntCC::SignedLessThanOrEqual,
+                            _ => IntCC::SignedGreaterThanOrEqual,
+                        };
+                        b.ins().icmp(cc, cmp, zero)
                     }
                     ("+", _) | ("-", _) | ("*", _) => {
                         let (res, ovf) = match *op {
@@ -432,12 +571,153 @@ impl Backend {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn emit_builtin(
+        &self,
+        b: &mut FunctionBuilder,
+        r: &Refs,
+        name: &str,
+        vals: &[cranelift_codegen::ir::Value],
+        arg_tys: &[Ty],
+        dest_ty: Ty,
+        line: cranelift_codegen::ir::Value,
+        col: cranelift_codegen::ir::Value,
+        span: Span,
+    ) -> Result<cranelift_codegen::ir::Value> {
+        let bits: Vec<_> = vals
+            .iter()
+            .zip(arg_tys)
+            .map(|(v, t)| self.to_bits(b, *v, *t))
+            .collect();
+        let call_named = |b: &mut FunctionBuilder,
+                          callee_name: &str,
+                          mut args: Vec<cranelift_codegen::ir::Value>|
+         -> Result<cranelift_codegen::ir::Value> {
+            let callee = r
+                .builtins
+                .get(callee_name)
+                .ok_or_else(|| err(format!("builtin {callee_name} not imported")))?;
+            args.push(line);
+            args.push(col);
+            let call = b.ins().call(*callee, &args);
+            Ok(b.inst_results(call)[0])
+        };
+        let suffix_kind = |n: &str| -> i64 {
+            if n.ends_with("_int") {
+                0
+            } else if n.ends_with("_uint") {
+                1
+            } else if n.ends_with("_float") {
+                2
+            } else if n.ends_with("_bool") {
+                3
+            } else {
+                4
+            }
+        };
+        let out_bits = if let Some(rest) = name.strip_prefix("record_make_") {
+            let rid: usize = rest.parse().map_err(|_| err("bad record_make"))?;
+            let decl = self
+                .structs
+                .get(rid)
+                .ok_or_else(|| err("unknown record"))?
+                .clone();
+            let n = b.ins().iconst(types::I64, decl.fields.len() as i64);
+            let rec = call_named(b, "omnix_record_make", vec![n])?;
+            for (i, (bit, (_, fty, _))) in bits.iter().zip(&decl.fields).enumerate() {
+                let idx = b.ins().iconst(types::I64, i as i64);
+                let kind = b.ins().iconst(types::I64, Self::kind_code(*fty));
+                let callee = r
+                    .builtins
+                    .get("omnix_record_set")
+                    .ok_or_else(|| err("record_set not imported"))?;
+                b.ins().call(*callee, &[rec, idx, *bit, kind]);
+            }
+            rec
+        } else if name.starts_with("field_get_") {
+            let idx: i64 = name
+                .rsplit('_')
+                .next()
+                .and_then(|x| x.parse().ok())
+                .ok_or_else(|| err("bad field_get"))?;
+            let idxv = b.ins().iconst(types::I64, idx);
+            let callee = r
+                .builtins
+                .get("omnix_record_get")
+                .ok_or_else(|| err("record_get not imported"))?;
+            let call = b.ins().call(*callee, &[bits[0], idxv]);
+            b.inst_results(call)[0]
+        } else if name.starts_with("field_set_") {
+            let idx: i64 = name
+                .rsplit('_')
+                .next()
+                .and_then(|x| x.parse().ok())
+                .ok_or_else(|| err("bad field_set"))?;
+            let idxv = b.ins().iconst(types::I64, idx);
+            let kind = b.ins().iconst(types::I64, Self::kind_code(arg_tys[1]));
+            let callee = r
+                .builtins
+                .get("omnix_record_set")
+                .ok_or_else(|| err("record_set not imported"))?;
+            b.ins().call(*callee, &[bits[0], idxv, bits[1], kind]);
+            b.ins().iconst(types::I64, 0)
+        } else if name.starts_with("enum_make_") {
+            let parts: Vec<&str> = name.split('_').collect();
+            let eid: usize = parts[2].parse().map_err(|_| err("bad enum_make"))?;
+            let tag: i64 = parts[3].parse().map_err(|_| err("bad enum_make"))?;
+            let decl = self
+                .enums
+                .get(eid)
+                .ok_or_else(|| err("unknown enum"))?
+                .clone();
+            let payload = decl.variants.get(tag as usize).and_then(|v| v.1);
+            let tagv = b.ins().iconst(types::I64, tag);
+            let kind = b
+                .ins()
+                .iconst(types::I64, payload.map(Self::kind_code).unwrap_or(0));
+            let has = b.ins().iconst(types::I64, i64::from(payload.is_some()));
+            call_named(b, "omnix_enum_make", vec![tagv, bits[0], kind, has])?
+        } else if name.starts_with("enum_tag_") {
+            let callee = r
+                .builtins
+                .get("omnix_enum_tag")
+                .ok_or_else(|| err("enum_tag not imported"))?;
+            let call = b.ins().call(*callee, &[bits[0]]);
+            b.inst_results(call)[0]
+        } else if name.starts_with("enum_payload_") {
+            call_named(b, "omnix_enum_payload", vec![bits[0]])?
+        } else if name.starts_with("option_some_") {
+            let kind = b.ins().iconst(types::I64, suffix_kind(name));
+            call_named(b, "omnix_option_some", vec![bits[0], kind])?
+        } else if name.starts_with("option_none_") {
+            let kind = b.ins().iconst(types::I64, suffix_kind(name));
+            call_named(b, "omnix_option_none", vec![kind])?
+        } else if name.starts_with("result_ok_") {
+            let kind = b.ins().iconst(types::I64, suffix_kind(name));
+            call_named(b, "omnix_result_ok", vec![bits[0], kind])?
+        } else if name.starts_with("result_err_msg_") {
+            call_named(b, "omnix_tagged_err", vec![bits[0]])?
+        } else if name.starts_with("result_err_") {
+            let kind = b.ins().iconst(types::I64, suffix_kind(name));
+            call_named(b, "omnix_result_err", vec![bits[0], kind])?
+        } else if name.starts_with("option_is_some_") || name.starts_with("result_is_ok_") {
+            call_named(b, "omnix_tagged_is", vec![bits[0]])?
+        } else if name.starts_with("option_unwrap_") || name.starts_with("result_unwrap_") {
+            call_named(b, "omnix_tagged_payload", vec![bits[0]])?
+        } else {
+            call_named(b, &format!("omnix_b_{name}"), bits)?
+        };
+        let _ = span;
+        Ok(self.unbox_bits(b, out_bits, dest_ty))
+    }
     fn define_main_wrapper(&mut self) -> Result<()> {
         let user_main = *self
             .funcs
             .get("main")
             .ok_or_else(|| err("no main function"))?;
         let mut sig = self.module.make_signature();
+        sig.params.push(AbiParam::new(types::I32));
+        sig.params.push(AbiParam::new(self.ptr));
         sig.returns.push(AbiParam::new(types::I32));
         let id = self
             .module
@@ -447,12 +727,18 @@ impl Backend {
         ctx.func.signature = sig;
         ctx.func.name = UserFuncName::user(0, id.as_u32());
         let callee = self.module.declare_func_in_func(user_main, &mut ctx.func);
+        let init = self
+            .module
+            .declare_func_in_func(self.init_args, &mut ctx.func);
         let mut fb_ctx = FunctionBuilderContext::new();
         {
             let mut b = FunctionBuilder::new(&mut ctx.func, &mut fb_ctx);
             let block = b.create_block();
+            b.append_block_params_for_function_params(block);
             b.switch_to_block(block);
             b.seal_block(block);
+            let params = b.block_params(block).to_vec();
+            b.ins().call(init, &params);
             b.ins().call(callee, &[]);
             let zero = b.ins().iconst(types::I32, 0);
             b.ins().return_(&[zero]);
@@ -469,10 +755,9 @@ impl Backend {
 }
 
 struct Refs {
+    builtins: HashMap<String, cranelift_codegen::ir::FuncRef>,
+    print_typed: cranelift_codegen::ir::FuncRef,
     trap: cranelift_codegen::ir::FuncRef,
-    print_i64: cranelift_codegen::ir::FuncRef,
-    print_bool: cranelift_codegen::ir::FuncRef,
-    print_string: cranelift_codegen::ir::FuncRef,
     concat: cranelift_codegen::ir::FuncRef,
     string_eq: cranelift_codegen::ir::FuncRef,
     depth: cranelift_codegen::ir::GlobalValue,
@@ -508,25 +793,67 @@ pub fn compile_object(mir: &MirProgram, opts: &BuildOptions) -> Result<Vec<u8>> 
         ptr,
         funcs: HashMap::new(),
         trap: FuncId::from_u32(0),
-        print_i64: FuncId::from_u32(0),
-        print_bool: FuncId::from_u32(0),
-        print_string: FuncId::from_u32(0),
         concat: FuncId::from_u32(0),
         string_eq: FuncId::from_u32(0),
+        print_typed: FuncId::from_u32(0),
+        init_args: FuncId::from_u32(0),
+        builtins: HashMap::new(),
+        structs: mir.structs.clone(),
+        enums: mir.enums.clone(),
         depth: DataId::from_u32(0),
         literals: HashMap::new(),
         limits: opts.limits,
     };
     be.trap = be.import("omnix_trap", &[types::I64, types::I64, types::I64], None)?;
-    be.print_i64 = be.import("omnix_print_i64", &[types::I64], None)?;
-    be.print_bool = be.import("omnix_print_bool", &[types::I8], None)?;
-    be.print_string = be.import("omnix_print_string", &[ptr], None)?;
     be.concat = be.import(
         "omnix_string_concat",
         &[ptr, ptr, types::I64, types::I64, types::I64],
         Some(ptr),
     )?;
     be.string_eq = be.import("omnix_string_eq", &[ptr, ptr], Some(types::I8))?;
+    be.print_typed = be.import("omnix_print_typed", &[types::I64, types::I64], None)?;
+    be.init_args = be.import("omnix_init_args", &[types::I32, ptr], None)?;
+    // Import every runtime builtin/helper used (uniform u64-bits ABI).
+    {
+        let mut used: Vec<(String, usize)> = Vec::new();
+        let helpers: &[(&str, usize)] = &[
+            ("omnix_record_make", 3),
+            ("omnix_record_set", 4),
+            ("omnix_record_get", 2),
+            ("omnix_enum_make", 6),
+            ("omnix_enum_tag", 1),
+            ("omnix_enum_payload", 3),
+            ("omnix_option_some", 4),
+            ("omnix_option_none", 3),
+            ("omnix_result_ok", 4),
+            ("omnix_result_err", 4),
+            ("omnix_tagged_is", 3),
+            ("omnix_tagged_payload", 3),
+            ("omnix_tagged_err", 3),
+            ("omnix_b_str_cmp", 4),
+        ];
+        for (n, arity) in helpers {
+            used.push((n.to_string(), *arity));
+        }
+        for f in &mir.functions {
+            for block in &f.blocks {
+                for ins in &block.instrs {
+                    if let InstrKind::Builtin { name, args } = &ins.kind {
+                        if omnix_compiler::builtins::lookup(name).is_some() {
+                            used.push((format!("omnix_b_{name}"), args.len() + 2));
+                        }
+                    }
+                }
+            }
+        }
+        used.sort();
+        used.dedup();
+        for (name, arity) in used {
+            let params = vec![types::I64; arity];
+            let id = be.import(&name, &params, Some(types::I64))?;
+            be.builtins.insert(name, id);
+        }
+    }
     be.depth = be
         .module
         .declare_data("omnix_call_depth", Linkage::Local, true, false)
@@ -639,7 +966,8 @@ pub fn build_executable(mir: &MirProgram, out: &Path, opts: &BuildOptions) -> Re
             .arg(&obj_path)
             .arg(&rt_path)
             .arg("-o")
-            .arg(out);
+            .arg(out)
+            .arg("-lm");
     }
     let output = cmd.output().map_err(|e| err(format!("linker {cc}: {e}")))?;
     let _ = std::fs::remove_dir_all(&dir);

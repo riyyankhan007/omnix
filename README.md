@@ -2,7 +2,7 @@
 
 **One language. Every possibility.**
 
-Omnix is an experimental statically typed programming language aiming to combine clear syntax, predictable resource use, safety, and native performance without sacrificing portability. Version 0.1 is a reference interpreter, not a native compiler or production-ready runtime.
+Omnix is an experimental statically typed programming language aiming to combine clear syntax, predictable resource use, safety, and native performance without sacrificing portability. G4 candidate: Rust compiler + Cranelift native backend + Python reference oracle; not production-ready, no public release.
 
 ## Development requirements
 
@@ -31,9 +31,9 @@ fn main() {
 }
 ```
 
-Implemented: lexer, recursive-descent parser, typed AST checking, immutable and mutable bindings, lexical scopes, functions and recursion, Bool/Int/String/Unit types, checked signed 64-bit arithmetic, conditions, loops, short-circuit logic, simple CLI diagnostics and execution limits.
+Implemented: typed HIR/MIR + verifier, Cranelift native executables, Int/UInt/Float/Bool/String/Unit, lists/maps/arrays, records/enums, Option/Result, pattern matching, for/break/continue, file/args/env IO, arena memory model (ADR 0003), stable diagnostics, assurance emit. See docs/G4.md and OMNIX-QUALITY-STANDARD.md.
 
-Not implemented: native machine code, ownership/borrowing, structs, external modules, GPU, concurrency, standard library beyond print, package manager, production sandbox or performance guarantees.
+Not implemented: ownership/borrowing or tracing GC, user generics, closures, modules/packages, concurrency/async/networking, LSP/formatter/debugger, production sandbox or performance guarantees.
 
 The reference implementation is written in Python to validate semantics without external dependencies; the intended production compiler is Rust-based. See [constitution](docs/CONSTITUTION.md) and [language specification](docs/LANGUAGE.md).
 

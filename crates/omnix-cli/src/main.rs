@@ -26,12 +26,17 @@ fn main() -> ExitCode {
     let mut output: Option<String> = None;
     let mut target: Option<String> = None;
     let mut i = 0;
+    let mut prog_args: Vec<String> = Vec::new();
     let parse_pos = |v: &str| -> Option<u64> { v.parse::<u64>().ok().filter(|x| *x > 0) };
     while i < args.len() {
         match args[i].as_str() {
+            "--" => {
+                prog_args = args[i + 1..].to_vec();
+                break;
+            }
             "--json" => {}
             "--version" => {
-                println!("omnix-rs 0.3.0 (G3)");
+                println!("omnix-rs 0.4.0 (G4)");
                 return ExitCode::SUCCESS;
             }
             "--steps" | "--max-source-bytes" | "--max-ast-depth" | "--emit" | "-o" | "--output"
@@ -54,11 +59,11 @@ fn main() -> ExitCode {
                 } else if flag == "--target" {
                     target = Some(v.clone());
                 } else if flag == "--emit" {
-                    if v != "hir" && v != "mir" {
+                    if v != "hir" && v != "mir" && v != "assurance" {
                         return fail(
                             &Diagnostic::new(
                                 "OMX-CLI-001",
-                                "--emit must be hir or mir",
+                                "--emit must be hir, mir or assurance",
                                 Span::default(),
                             ),
                             json,
@@ -173,14 +178,39 @@ fn main() -> ExitCode {
         Err(d) => return fail(&d, json, &file),
     };
     if let Some(kind) = emit {
-        print!(
-            "{}",
-            if kind == "hir" {
-                hir::dump_hir(&hir_prog)
-            } else {
-                mir::dump_mir(&mir_prog)
-            }
-        );
+        if kind == "assurance" {
+            // Machine-readable assurance artifact (G4): effects, types,
+            // verification status, explicitly unverified assumptions.
+            let funcs: Vec<String> = mir_prog
+                .functions
+                .iter()
+                .map(|f| {
+                    let params: Vec<String> = f
+                        .params
+                        .iter()
+                        .map(|i| format!("{:?}", f.locals[*i].ty.name()))
+                        .collect();
+                    format!(
+                        "{{\"name\": {:?}, \"params\": [{}], \"result\": {:?}, \"effects\": {:?}}}",
+                        f.name,
+                        params.join(","),
+                        f.result.name(),
+                        f.effects.iter().collect::<Vec<_>>()
+                    )
+                })
+                .collect();
+            println!("{{\"schema_version\": 1, \"ir_version\": {}, \"verified\": \"mir-verifier\", \"functions\": [{}], \"unverified_assumptions\": [\"no mathematical proof claimed\", \"arena retention until exit\", \"runtime IO errors are values, not proofs\"]}}",
+                mir_prog.version, funcs.join(","));
+        } else {
+            print!(
+                "{}",
+                if kind == "hir" {
+                    hir::dump_hir(&hir_prog)
+                } else {
+                    mir::dump_mir(&mir_prog)
+                }
+            );
+        }
         return ExitCode::SUCCESS;
     }
     if cmd == "build" {
@@ -246,6 +276,7 @@ fn main() -> ExitCode {
         Ok(v) => v,
         Err(d) => return fail(&d, json, &file),
     };
+    interp.args = prog_args;
     match interp.run_main() {
         Ok(()) => {
             for line in &interp.output {

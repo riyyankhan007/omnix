@@ -1,0 +1,152 @@
+// large_collection.omx -- 10,000 Ints and a 2,000-entry map.
+//
+// Demonstrates: range loops at scale, push_int, sort_int on a large
+// reversed list, contains_int, get_int with match, map_string_int with
+// int_to_string keys, map_keys/map_contains, and break/continue over a
+// big scan. Every printed number is fixed and deterministic.
+
+fn main() {
+    print("=== Large Collection ===");
+
+    let n = 10000;
+    var numbers: ListInt = [];
+    for i in range(0, n) {
+        // Insert in reverse so sort_int has real work to do.
+        push_int(numbers, n - 1 - i);
+    }
+    print("List size:");
+    print(len(numbers));
+    print("First element before sorting:");
+    print(numbers[0]);
+    print("Last element before sorting:");
+    print(numbers[len(numbers) - 1]);
+
+    var sum_before = 0;
+    for x in numbers {
+        sum_before = sum_before + x;
+    }
+    print("Sum before sorting:");
+    print(sum_before);
+
+    sort_int(numbers);
+    print("First element after sorting:");
+    print(numbers[0]);
+    print("Last element after sorting:");
+    print(numbers[len(numbers) - 1]);
+    print("Middle element after sorting:");
+    print(numbers[len(numbers) / 2]);
+
+    var sum_after = 0;
+    var evens = 0;
+    for x in numbers {
+        sum_after = sum_after + x;
+        if x % 2 != 0 {
+            continue;
+        }
+        evens = evens + 1;
+    }
+    print("Sum after sorting (must match):");
+    print(sum_after);
+    print("Even count:");
+    print(evens);
+    print("Mean:");
+    print(to_float(sum_after) / to_float(len(numbers)));
+
+    if contains_int(numbers, 9999) {
+        print("contains 9999: yes");
+    } else {
+        print("contains 9999: no");
+    }
+    if contains_int(numbers, 10000) {
+        print("contains 10000: yes");
+    } else {
+        print("contains 10000: no");
+    }
+
+    match get_int(numbers, 1234) {
+        Some(value) => {
+            print("Element at index 1234:");
+            print(value);
+        }
+        None => {
+            print("Index 1234 missing");
+        }
+    }
+    match get_int(numbers, 10000) {
+        Some(value) => {
+            print("Out-of-range index unexpectedly returned:");
+            print(value);
+        }
+        None => {
+            print("Out-of-range get_int correctly returned None");
+        }
+    }
+
+    // First element above a threshold, stopping early with break.
+    var first_above = -1;
+    for x in numbers {
+        if x > 9990 {
+            first_above = x;
+            break;
+        }
+    }
+    print("First element above 9990:");
+    print(first_above);
+
+    // A 2,000-entry map: key is the number as text, value is the number.
+    var table = map_string_int();
+    for i in range(0, 2000) {
+        map_put(table, int_to_string(i), i);
+    }
+    print("Map size:");
+    print(len(map_keys(table)));
+
+    var map_sum = 0;
+    for i in range(0, 2000) {
+        match map_get(table, int_to_string(i)) {
+            Some(value) => {
+                map_sum = map_sum + value;
+            }
+            None => {
+                print("Missing map entry:");
+                print(i);
+                break;
+            }
+        }
+    }
+    print("Sum of all map values:");
+    print(map_sum);
+
+    if map_contains(table, "9999") {
+        print("map contains '9999': yes");
+    } else {
+        print("map contains '9999': no");
+    }
+    if map_contains(table, "2000") {
+        print("map contains '2000': yes");
+    } else {
+        print("map contains '2000': no");
+    }
+
+    // Overwriting a key returns the previous value as Some(...).
+    match map_put(table, "42", 424242) {
+        Some(previous) => {
+            print("Previous value for key '42':");
+            print(previous);
+        }
+        None => {
+            print("Key '42' had no previous value");
+        }
+    }
+    match map_get(table, "42") {
+        Some(value) => {
+            print("New value for key '42':");
+            print(value);
+        }
+        None => {
+            print("Key '42' missing after update");
+        }
+    }
+    print("Map size after overwrite (unchanged):");
+    print(len(map_keys(table)));
+}

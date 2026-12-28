@@ -1,0 +1,90 @@
+// word_frequency.omx -- count words with a MapStringInt.
+//
+// Demonstrates: string_split, string_join, map_string_int, map_get,
+// map_put, map_contains, map_keys, contains_string, push_string,
+// for-in over a list, match on OptionInt, and a helper function.
+
+fn count_of(counts: MapStringInt, word: String) -> Int {
+    match map_get(counts, word) {
+        Some(n) => {
+            return n;
+        }
+        None => {
+            return 0;
+        }
+    }
+}
+
+fn main() {
+    print("=== Word Frequency ===");
+
+    let text = "the quick brown fox jumps over the lazy dog the fox runs and the dog sleeps";
+    let words = string_split(text, " ");
+    print("Text:");
+    print(text);
+    print("Total words:");
+    print(len(words));
+
+    var counts = map_string_int();
+    var vocabulary: ListString = [];
+    for word in words {
+        if contains_string(vocabulary, word) {
+            // Already seen: bump the existing count.
+            let updated = count_of(counts, word) + 1;
+            map_put(counts, word, updated);
+        } else {
+            push_string(vocabulary, word);
+            map_put(counts, word, 1);
+        }
+    }
+
+    print("Unique words:");
+    print(len(vocabulary));
+    print("Distinct keys in map:");
+    print(len(map_keys(counts)));
+
+    // Print in first-seen order (vocabulary order) so the output is
+    // deterministic regardless of map iteration order.
+    print("Frequencies (first-seen order):");
+    for word in vocabulary {
+        var parts: ListString = [];
+        push_string(parts, word);
+        push_string(parts, int_to_string(count_of(counts, word)));
+        print(string_join(parts, " = "));
+    }
+
+    // Most frequent word, found by scanning the vocabulary.
+    var best_word = "";
+    var best_count = 0;
+    for word in vocabulary {
+        let n = count_of(counts, word);
+        if n > best_count {
+            best_count = n;
+            best_word = word;
+        }
+    }
+    print("Most frequent word:");
+    print(best_word);
+    print("Its count:");
+    print(best_count);
+
+    // Membership checks, including a word that never appears.
+    if map_contains(counts, "fox") {
+        print("map contains 'fox': yes");
+    } else {
+        print("map contains 'fox': no");
+    }
+    match map_get(counts, "zebra") {
+        Some(n) => {
+            print("zebra count:");
+            print(n);
+        }
+        None => {
+            print("'zebra' is not in the text");
+        }
+    }
+
+    // Re-join the vocabulary into one line.
+    print("Vocabulary:");
+    print(string_join(vocabulary, ", "));
+}

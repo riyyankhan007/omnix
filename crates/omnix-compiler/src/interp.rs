@@ -10,7 +10,9 @@
 //! trap codes and observable output agree (differential-tested).
 use crate::diagnostics::{Diagnostic, Limits, Result, Span};
 use crate::mir::{InstrKind, MirProgram, Terminator};
-use crate::syntax::Value;
+use crate::syntax::{format_float, Value};
+use std::cell::RefCell;
+use std::rc::Rc;
 
 fn err(code: &'static str, msg: &str, span: Span) -> Diagnostic {
     Diagnostic::new(code, msg, span)
@@ -22,6 +24,7 @@ pub struct Interpreter<'a> {
     steps: u64,
     depth: usize,
     limits: Limits,
+    pub args: Vec<String>,
 }
 impl<'a> Interpreter<'a> {
     pub fn new(prog: &'a MirProgram, steps: u64, limits: Limits) -> Result<Self> {
@@ -38,6 +41,7 @@ impl<'a> Interpreter<'a> {
             steps,
             depth: 0,
             limits,
+            args: Vec::new(),
         })
     }
     fn tick(&mut self, span: Span) -> Result<()> {
@@ -84,13 +88,15 @@ impl<'a> Interpreter<'a> {
                     InstrKind::Copy(src) => Some(get(&locals, *src)?),
                     InstrKind::Print(a) => {
                         let v = get(&locals, *a)?;
-                        self.output.push(match v {
-                            Value::Bool(b) => b.to_string(),
-                            Value::Int(i) => i.to_string(),
-                            Value::String(s) => s,
-                            Value::Unit => String::new(),
-                        });
+                        self.output.push(display(&v));
                         None
+                    }
+                    InstrKind::Builtin { name, args } => {
+                        let mut vals = Vec::new();
+                        for a in args {
+                            vals.push(get(&locals, *a)?);
+                        }
+                        Some(self.builtin(name, vals, ins.span)?)
                     }
                     InstrKind::Call { name, args } => {
                         let mut vals = Vec::new();
@@ -108,6 +114,7 @@ impl<'a> Interpreter<'a> {
                                     err("OMX-RUNTIME-001", "integer overflow", ins.span)
                                 })?)
                             }
+                            (&"-", Value::Float(v)) => Value::Float(-v),
                             _ => return Err(err("OMX-RUNTIME-003", "unary type error", ins.span)),
                         })
                     }
@@ -147,6 +154,684 @@ impl<'a> Interpreter<'a> {
     }
 }
 
+pub fn display(v: &Value) -> String {
+    match v {
+        Value::Int(i) => i.to_string(),
+        Value::UInt(i) => i.to_string(),
+        Value::Float(f) => format_float(*f),
+        Value::Bool(b) => b.to_string(),
+        Value::String(s) => s.clone(),
+        Value::Unit => String::new(),
+        Value::ListInt(l) => format!(
+            "[{}]",
+            l.borrow()
+                .iter()
+                .map(|x| x.to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        Value::ListString(l) => format!("[{}]", l.borrow().join(", ")),
+        Value::ListFloat(l) => format!(
+            "[{}]",
+            l.borrow()
+                .iter()
+                .map(|x| format_float(*x))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        Value::ListBool(l) => format!(
+            "[{}]",
+            l.borrow()
+                .iter()
+                .map(|x| x.to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        Value::MapStringInt(m) => format!(
+            "{{{}}}",
+            m.borrow()
+                .iter()
+                .map(|(k, v)| format!("{k}: {v}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        Value::MapStringString(m) => format!(
+            "{{{}}}",
+            m.borrow()
+                .iter()
+                .map(|(k, v)| format!("{k}: {v}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        Value::OptionVal(None) => "None".into(),
+        Value::OptionVal(Some(x)) => format!("Some({})", display(x)),
+        Value::ResultVal(Ok(x)) => format!("Ok({})", display(x)),
+        Value::ResultVal(Err(e)) => format!("Err({e})"),
+        Value::Record(_, f) => format!(
+            "({})",
+            f.borrow()
+                .iter()
+                .map(display)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        Value::EnumVal(_, tag, p) => match p {
+            None => format!("Variant{tag}"),
+            Some(x) => format!("Variant{tag}({})", display(x)),
+        },
+    }
+}
+fn as_int(v: &Value, span: Span) -> Result<i64> {
+    match v {
+        Value::Int(i) => Ok(*i),
+        _ => Err(err("OMX-RUNTIME-003", "expected Int", span)),
+    }
+}
+fn as_str(v: &Value, span: Span) -> Result<String> {
+    match v {
+        Value::String(s) => Ok(s.clone()),
+        _ => Err(err("OMX-RUNTIME-003", "expected String", span)),
+    }
+}
+fn opt(v: Option<Value>) -> Value {
+    Value::OptionVal(v.map(Box::new))
+}
+fn res_ok(v: Value) -> Value {
+    Value::ResultVal(Ok(Box::new(v)))
+}
+fn res_err(e: String) -> Value {
+    Value::ResultVal(Err(e))
+}
+impl<'a> Interpreter<'a> {
+    fn builtin(&mut self, name: &str, args: Vec<Value>, span: Span) -> Result<Value> {
+        let a = &args;
+        Ok(match name {
+            "list_int" => Value::ListInt(Rc::new(RefCell::new(vec![]))),
+            "list_string" => Value::ListString(Rc::new(RefCell::new(vec![]))),
+            "list_float" => Value::ListFloat(Rc::new(RefCell::new(vec![]))),
+            "list_bool" => Value::ListBool(Rc::new(RefCell::new(vec![]))),
+            "map_string_int" => Value::MapStringInt(Rc::new(RefCell::new(Default::default()))),
+            "map_string_string" => {
+                Value::MapStringString(Rc::new(RefCell::new(Default::default())))
+            }
+            "range" => {
+                let (x, y) = (as_int(&a[0], span)?, as_int(&a[1], span)?);
+                if y > x && y - x > 10_000_000 {
+                    return Err(err("OMX-LIMIT-003", "range too large", span));
+                }
+                Value::ListInt(Rc::new(RefCell::new((x..y).collect())))
+            }
+            "push_int" => {
+                if let Value::ListInt(l) = &a[0] {
+                    l.borrow_mut().push(as_int(&a[1], span)?);
+                }
+                Value::Unit
+            }
+            "push_string" => {
+                if let Value::ListString(l) = &a[0] {
+                    l.borrow_mut().push(as_str(&a[1], span)?);
+                }
+                Value::Unit
+            }
+            "push_float" => {
+                if let (Value::ListFloat(l), Value::Float(v)) = (&a[0], &a[1]) {
+                    l.borrow_mut().push(*v);
+                }
+                Value::Unit
+            }
+            "push_bool" => {
+                if let (Value::ListBool(l), Value::Bool(v)) = (&a[0], &a[1]) {
+                    l.borrow_mut().push(*v);
+                }
+                Value::Unit
+            }
+            "pop_int" => {
+                if let Value::ListInt(l) = &a[0] {
+                    opt(l.borrow_mut().pop().map(Value::Int))
+                } else {
+                    opt(None)
+                }
+            }
+            "pop_string" => {
+                if let Value::ListString(l) = &a[0] {
+                    opt(l.borrow_mut().pop().map(Value::String))
+                } else {
+                    opt(None)
+                }
+            }
+            "get_int" | "index_int" => {
+                let i = as_int(&a[1], span)?;
+                let v = if let Value::ListInt(l) = &a[0] {
+                    usize::try_from(i)
+                        .ok()
+                        .and_then(|i| l.borrow().get(i).copied())
+                } else {
+                    None
+                };
+                if name.starts_with("index") {
+                    Value::Int(
+                        v.ok_or_else(|| err("OMX-RUNTIME-004", "index out of bounds", span))?,
+                    )
+                } else {
+                    opt(v.map(Value::Int))
+                }
+            }
+            "get_string" | "index_string" => {
+                let i = as_int(&a[1], span)?;
+                let v = if let Value::ListString(l) = &a[0] {
+                    usize::try_from(i)
+                        .ok()
+                        .and_then(|i| l.borrow().get(i).cloned())
+                } else {
+                    None
+                };
+                if name.starts_with("index") {
+                    Value::String(
+                        v.ok_or_else(|| err("OMX-RUNTIME-004", "index out of bounds", span))?,
+                    )
+                } else {
+                    opt(v.map(Value::String))
+                }
+            }
+            "get_float" | "index_float" => {
+                let i = as_int(&a[1], span)?;
+                let v = if let Value::ListFloat(l) = &a[0] {
+                    usize::try_from(i)
+                        .ok()
+                        .and_then(|i| l.borrow().get(i).copied())
+                } else {
+                    None
+                };
+                if name.starts_with("index") {
+                    Value::Float(
+                        v.ok_or_else(|| err("OMX-RUNTIME-004", "index out of bounds", span))?,
+                    )
+                } else {
+                    opt(v.map(Value::Float))
+                }
+            }
+            "get_bool" | "index_bool" => {
+                let i = as_int(&a[1], span)?;
+                let v = if let Value::ListBool(l) = &a[0] {
+                    usize::try_from(i)
+                        .ok()
+                        .and_then(|i| l.borrow().get(i).copied())
+                } else {
+                    None
+                };
+                if name.starts_with("index") {
+                    Value::Bool(
+                        v.ok_or_else(|| err("OMX-RUNTIME-004", "index out of bounds", span))?,
+                    )
+                } else {
+                    opt(v.map(Value::Bool))
+                }
+            }
+            "set_int" | "index_set_int" => {
+                let i = as_int(&a[1], span)?;
+                let mut ok = false;
+                if let Value::ListInt(l) = &a[0] {
+                    if let Ok(i) = usize::try_from(i) {
+                        let mut l = l.borrow_mut();
+                        if i < l.len() {
+                            l[i] = as_int(&a[2], span)?;
+                            ok = true;
+                        }
+                    }
+                }
+                if name.starts_with("index") && !ok {
+                    return Err(err("OMX-RUNTIME-004", "index out of bounds", span));
+                }
+                if name.starts_with("index") {
+                    Value::Unit
+                } else {
+                    Value::Bool(ok)
+                }
+            }
+            "set_string" | "index_set_string" => {
+                let i = as_int(&a[1], span)?;
+                let mut ok = false;
+                if let Value::ListString(l) = &a[0] {
+                    if let Ok(i) = usize::try_from(i) {
+                        let mut l = l.borrow_mut();
+                        if i < l.len() {
+                            l[i] = as_str(&a[2], span)?;
+                            ok = true;
+                        }
+                    }
+                }
+                if name.starts_with("index") && !ok {
+                    return Err(err("OMX-RUNTIME-004", "index out of bounds", span));
+                }
+                if name.starts_with("index") {
+                    Value::Unit
+                } else {
+                    Value::Bool(ok)
+                }
+            }
+            "remove_int" => {
+                let i = as_int(&a[1], span)?;
+                if let Value::ListInt(l) = &a[0] {
+                    let mut l = l.borrow_mut();
+                    opt(usize::try_from(i)
+                        .ok()
+                        .filter(|i| *i < l.len())
+                        .map(|i| Value::Int(l.remove(i))))
+                } else {
+                    opt(None)
+                }
+            }
+            "remove_string" => {
+                let i = as_int(&a[1], span)?;
+                if let Value::ListString(l) = &a[0] {
+                    let mut l = l.borrow_mut();
+                    opt(usize::try_from(i)
+                        .ok()
+                        .filter(|i| *i < l.len())
+                        .map(|i| Value::String(l.remove(i))))
+                } else {
+                    opt(None)
+                }
+            }
+            "len_int" => Value::Int(if let Value::ListInt(l) = &a[0] {
+                l.borrow().len() as i64
+            } else {
+                0
+            }),
+            "len_string" => Value::Int(if let Value::ListString(l) = &a[0] {
+                l.borrow().len() as i64
+            } else {
+                0
+            }),
+            "len_float" => Value::Int(if let Value::ListFloat(l) = &a[0] {
+                l.borrow().len() as i64
+            } else {
+                0
+            }),
+            "len_bool" => Value::Int(if let Value::ListBool(l) = &a[0] {
+                l.borrow().len() as i64
+            } else {
+                0
+            }),
+            "sort_int" => {
+                if let Value::ListInt(l) = &a[0] {
+                    l.borrow_mut().sort_unstable();
+                }
+                Value::Unit
+            }
+            "sort_string" => {
+                if let Value::ListString(l) = &a[0] {
+                    l.borrow_mut().sort();
+                }
+                Value::Unit
+            }
+            "contains_int" => Value::Bool(if let Value::ListInt(l) = &a[0] {
+                l.borrow().contains(&as_int(&a[1], span)?)
+            } else {
+                false
+            }),
+            "contains_string" => Value::Bool(if let Value::ListString(l) = &a[0] {
+                l.borrow().contains(&as_str(&a[1], span)?)
+            } else {
+                false
+            }),
+            "map_put_int" => {
+                let k = as_str(&a[1], span)?;
+                let v = as_int(&a[2], span)?;
+                if let Value::MapStringInt(m) = &a[0] {
+                    opt(m.borrow_mut().put(k, v).map(Value::Int))
+                } else {
+                    opt(None)
+                }
+            }
+            "map_get_int" => {
+                let k = as_str(&a[1], span)?;
+                opt(if let Value::MapStringInt(m) = &a[0] {
+                    m.borrow().get(&k).copied().map(Value::Int)
+                } else {
+                    None
+                })
+            }
+            "map_contains_int" => {
+                let k = as_str(&a[1], span)?;
+                Value::Bool(if let Value::MapStringInt(m) = &a[0] {
+                    m.borrow().contains(&k)
+                } else {
+                    false
+                })
+            }
+            "map_remove_int" => {
+                let k = as_str(&a[1], span)?;
+                if let Value::MapStringInt(m) = &a[0] {
+                    opt(m.borrow_mut().remove(&k).map(Value::Int))
+                } else {
+                    opt(None)
+                }
+            }
+            "map_len_int" => Value::Int(if let Value::MapStringInt(m) = &a[0] {
+                m.borrow().len() as i64
+            } else {
+                0
+            }),
+            "map_keys_int" => Value::ListString(Rc::new(RefCell::new(
+                if let Value::MapStringInt(m) = &a[0] {
+                    m.borrow().keys()
+                } else {
+                    vec![]
+                },
+            ))),
+            "map_put_string" => {
+                let k = as_str(&a[1], span)?;
+                let v = as_str(&a[2], span)?;
+                if let Value::MapStringString(m) = &a[0] {
+                    opt(m.borrow_mut().put(k, v).map(Value::String))
+                } else {
+                    opt(None)
+                }
+            }
+            "map_get_string" => {
+                let k = as_str(&a[1], span)?;
+                opt(if let Value::MapStringString(m) = &a[0] {
+                    m.borrow().get(&k).cloned().map(Value::String)
+                } else {
+                    None
+                })
+            }
+            "map_contains_string" => {
+                let k = as_str(&a[1], span)?;
+                Value::Bool(if let Value::MapStringString(m) = &a[0] {
+                    m.borrow().contains(&k)
+                } else {
+                    false
+                })
+            }
+            "map_remove_string" => {
+                let k = as_str(&a[1], span)?;
+                if let Value::MapStringString(m) = &a[0] {
+                    opt(m.borrow_mut().remove(&k).map(Value::String))
+                } else {
+                    opt(None)
+                }
+            }
+            "map_len_string" => Value::Int(if let Value::MapStringString(m) = &a[0] {
+                m.borrow().len() as i64
+            } else {
+                0
+            }),
+            "map_keys_string" => Value::ListString(Rc::new(RefCell::new(
+                if let Value::MapStringString(m) = &a[0] {
+                    m.borrow().keys()
+                } else {
+                    vec![]
+                },
+            ))),
+            "str_len" => Value::Int(as_str(&a[0], span)?.chars().count() as i64),
+            "str_bytes" => Value::Int(as_str(&a[0], span)?.len() as i64),
+            "str_slice" => {
+                let s = as_str(&a[0], span)?;
+                let (x, y) = (as_int(&a[1], span)?, as_int(&a[2], span)?);
+                let chars: Vec<char> = s.chars().collect();
+                if x < 0 || y < x || y as usize > chars.len() {
+                    res_err("slice out of bounds".into())
+                } else {
+                    res_ok(Value::String(
+                        chars[x as usize..y as usize].iter().collect(),
+                    ))
+                }
+            }
+            "str_contains" => Value::Bool(as_str(&a[0], span)?.contains(&as_str(&a[1], span)?)),
+            "str_split" => {
+                let s = as_str(&a[0], span)?;
+                let sep = as_str(&a[1], span)?;
+                let parts: Vec<String> = if sep.is_empty() {
+                    s.chars().map(|c| c.to_string()).collect()
+                } else {
+                    s.split(&sep).map(|x| x.to_string()).collect()
+                };
+                Value::ListString(Rc::new(RefCell::new(parts)))
+            }
+            "str_join" => {
+                let sep = as_str(&a[1], span)?;
+                Value::String(if let Value::ListString(l) = &a[0] {
+                    l.borrow().join(&sep)
+                } else {
+                    String::new()
+                })
+            }
+            "str_upper" => Value::String(as_str(&a[0], span)?.to_ascii_uppercase()),
+            "str_lower" => Value::String(as_str(&a[0], span)?.to_ascii_lowercase()),
+            "str_trim" => Value::String(as_str(&a[0], span)?.trim().to_string()),
+            "str_get" => {
+                let s = as_str(&a[0], span)?;
+                let i = as_int(&a[1], span)?;
+                opt(usize::try_from(i)
+                    .ok()
+                    .and_then(|i| s.chars().nth(i))
+                    .map(|c| Value::String(c.to_string())))
+            }
+            "str_cmp" => {
+                let (x, y) = (as_str(&a[0], span)?, as_str(&a[1], span)?);
+                Value::Int(match x.cmp(&y) {
+                    std::cmp::Ordering::Less => -1,
+                    std::cmp::Ordering::Equal => 0,
+                    std::cmp::Ordering::Greater => 1,
+                })
+            }
+            "int_to_string" => Value::String(as_int(&a[0], span)?.to_string()),
+            "uint_to_string" => Value::String(if let Value::UInt(v) = a[0] {
+                v.to_string()
+            } else {
+                String::new()
+            }),
+            "float_to_string" => Value::String(if let Value::Float(v) = a[0] {
+                format_float(v)
+            } else {
+                String::new()
+            }),
+            "bool_to_string" => Value::String(if let Value::Bool(v) = a[0] {
+                v.to_string()
+            } else {
+                String::new()
+            }),
+            "string_to_int" => {
+                let s = as_str(&a[0], span)?;
+                match s.trim().parse::<i64>() {
+                    Ok(v) => res_ok(Value::Int(v)),
+                    Err(_) => res_err(format!("invalid integer: {s}")),
+                }
+            }
+            "string_to_float" => {
+                let s = as_str(&a[0], span)?;
+                match s.trim().parse::<f64>() {
+                    Ok(v) if v.is_finite() => res_ok(Value::Float(v)),
+                    _ => res_err(format!("invalid float: {s}")),
+                }
+            }
+            "to_float" => Value::Float(as_int(&a[0], span)? as f64),
+            "to_int" => {
+                let v = if let Value::Float(v) = a[0] { v } else { 0.0 };
+                if !v.is_finite() || v >= (i64::MAX as f64) || v < (i64::MIN as f64) {
+                    return Err(err(
+                        "OMX-RUNTIME-001",
+                        "float to int conversion out of range",
+                        span,
+                    ));
+                }
+                Value::Int(v as i64)
+            }
+            "int_to_uint" => {
+                let v = as_int(&a[0], span)?;
+                Value::UInt(
+                    u64::try_from(v)
+                        .map_err(|_| err("OMX-RUNTIME-001", "negative to UInt conversion", span))?,
+                )
+            }
+            "uint_to_int" => {
+                let v = if let Value::UInt(v) = a[0] { v } else { 0 };
+                Value::Int(i64::try_from(v).map_err(|_| {
+                    err(
+                        "OMX-RUNTIME-001",
+                        "UInt to Int conversion out of range",
+                        span,
+                    )
+                })?)
+            }
+            "uint_to_float" => Value::Float(if let Value::UInt(v) = a[0] {
+                v as f64
+            } else {
+                0.0
+            }),
+            "arg_count" => Value::Int(self.args.len() as i64),
+            "arg" => {
+                let i = as_int(&a[0], span)?;
+                opt(usize::try_from(i)
+                    .ok()
+                    .and_then(|i| self.args.get(i).cloned())
+                    .map(Value::String))
+            }
+            "env" => opt(std::env::var(as_str(&a[0], span)?).ok().map(Value::String)),
+            "read_line" => {
+                let mut line = String::new();
+                match std::io::stdin().read_line(&mut line) {
+                    Ok(0) => opt(None),
+                    Ok(_) => opt(Some(Value::String(
+                        line.trim_end_matches(['\n', '\r']).to_string(),
+                    ))),
+                    Err(e) => return Err(err("OMX-IO-001", &e.to_string(), span)),
+                }
+            }
+            "read_file" => {
+                let path = as_str(&a[0], span)?;
+                match std::fs::read(&path) {
+                    Ok(bytes) => match String::from_utf8(bytes) {
+                        Ok(s) => res_ok(Value::String(s)),
+                        Err(_) => res_err(format!("file is not valid UTF-8: {path}")),
+                    },
+                    Err(_) => res_err(format!("cannot read {path}: No such file or directory")),
+                }
+            }
+            "write_file" | "append_file" => {
+                let path = as_str(&a[0], span)?;
+                let content = as_str(&a[1], span)?;
+                use std::io::Write;
+                let r = if name == "write_file" {
+                    std::fs::write(&path, &content)
+                } else {
+                    std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(&path)
+                        .and_then(|mut f| f.write_all(content.as_bytes()))
+                };
+                match r {
+                    Ok(()) => res_ok(Value::Int(content.len() as i64)),
+                    Err(_) => res_err(format!("cannot write {path}: No such file or directory")),
+                }
+            }
+            "file_exists" => Value::Bool(std::path::Path::new(&as_str(&a[0], span)?).exists()),
+            n if n.starts_with("option_some_") || n.starts_with("result_ok_") => {
+                if n.starts_with("option") {
+                    opt(Some(a[0].clone()))
+                } else {
+                    res_ok(a[0].clone())
+                }
+            }
+            n if n.starts_with("option_none_") => opt(None),
+            n if n.starts_with("result_err_") && !n.starts_with("result_err_msg") => {
+                res_err(as_str(&a[0], span)?)
+            }
+            n if n.starts_with("option_is_some_") => {
+                Value::Bool(matches!(&a[0], Value::OptionVal(Some(_))))
+            }
+            n if n.starts_with("option_unwrap_") => match &a[0] {
+                Value::OptionVal(Some(v)) => (**v).clone(),
+                _ => return Err(err("OMX-RUNTIME-004", "unwrap of None", span)),
+            },
+            n if n.starts_with("result_is_ok_") => {
+                Value::Bool(matches!(&a[0], Value::ResultVal(Ok(_))))
+            }
+            n if n.starts_with("result_unwrap_") => match &a[0] {
+                Value::ResultVal(Ok(v)) => (**v).clone(),
+                _ => return Err(err("OMX-RUNTIME-004", "unwrap of Err", span)),
+            },
+            n if n.starts_with("result_err_msg_") => match &a[0] {
+                Value::ResultVal(Err(e)) => Value::String(e.clone()),
+                _ => return Err(err("OMX-RUNTIME-004", "error message of Ok", span)),
+            },
+            n if n.starts_with("record_make_") => {
+                let id = n_parse(n, 2, span)?;
+                Value::Record(id as u16, Rc::new(RefCell::new(args.clone())))
+            }
+            n if n.starts_with("field_get_") => {
+                let idx = n_parse(n, 3, span)?;
+                match &a[0] {
+                    Value::Record(_, f) => f
+                        .borrow()
+                        .get(idx)
+                        .cloned()
+                        .ok_or_else(|| err("OMX-RUNTIME-003", "field out of range", span))?,
+                    _ => return Err(err("OMX-RUNTIME-003", "field access on non-record", span)),
+                }
+            }
+            n if n.starts_with("field_set_") => {
+                let idx = n_parse(n, 3, span)?;
+                match &a[0] {
+                    Value::Record(_, f) => {
+                        let mut f = f.borrow_mut();
+                        if idx >= f.len() {
+                            return Err(err("OMX-RUNTIME-003", "field out of range", span));
+                        }
+                        f[idx] = a[1].clone();
+                        Value::Unit
+                    }
+                    _ => return Err(err("OMX-RUNTIME-003", "field access on non-record", span)),
+                }
+            }
+            n if n.starts_with("enum_make_") => {
+                let id = n_parse(n, 2, span)?;
+                let tag = n_parse(n, 3, span)?;
+                let payload = self
+                    .prog
+                    .enums
+                    .get(id)
+                    .and_then(|d| d.variants.get(tag))
+                    .map(|v| v.1.is_some())
+                    .unwrap_or(false);
+                Value::EnumVal(
+                    id as u16,
+                    tag as u16,
+                    if payload {
+                        Some(Box::new(a[0].clone()))
+                    } else {
+                        None
+                    },
+                )
+            }
+            n if n.starts_with("enum_tag_") => match &a[0] {
+                Value::EnumVal(_, tag, _) => Value::Int(*tag as i64),
+                _ => return Err(err("OMX-RUNTIME-003", "tag of non-enum", span)),
+            },
+            n if n.starts_with("enum_payload_") => match &a[0] {
+                Value::EnumVal(_, _, Some(v)) => (**v).clone(),
+                _ => return Err(err("OMX-RUNTIME-004", "payload of unit variant", span)),
+            },
+            _ => {
+                return Err(err(
+                    "OMX-RUNTIME-003",
+                    &format!("unknown builtin {name}"),
+                    span,
+                ))
+            }
+        })
+    }
+}
+fn n_parse(name: &str, idx: usize, span: Span) -> Result<usize> {
+    name.split('_')
+        .nth(idx)
+        .and_then(|x| x.parse().ok())
+        .ok_or_else(|| err("OMX-RUNTIME-003", "malformed builtin name", span))
+}
+
 fn binary(op: &str, l: Value, r: Value, span: Span, limits: &Limits) -> Result<Value> {
     Ok(match (op, l, r) {
         ("&&", Value::Bool(a), Value::Bool(b)) => Value::Bool(a && b),
@@ -177,6 +862,43 @@ fn binary(op: &str, l: Value, r: Value, span: Span, limits: &Limits) -> Result<V
             };
             Value::Int(v.ok_or_else(|| err("OMX-RUNTIME-001", "integer overflow", span))?)
         }
+        ("<", Value::String(a), Value::String(b)) => Value::Bool(a < b),
+        (">", Value::String(a), Value::String(b)) => Value::Bool(a > b),
+        ("<=", Value::String(a), Value::String(b)) => Value::Bool(a <= b),
+        (">=", Value::String(a), Value::String(b)) => Value::Bool(a >= b),
+        (op, Value::UInt(a), Value::UInt(b)) => match op {
+            "<" => Value::Bool(a < b),
+            ">" => Value::Bool(a > b),
+            "<=" => Value::Bool(a <= b),
+            ">=" => Value::Bool(a >= b),
+            "/" | "%" if b == 0 => return Err(err("OMX-RUNTIME-002", "division by zero", span)),
+            "+" => Value::UInt(
+                a.checked_add(b)
+                    .ok_or_else(|| err("OMX-RUNTIME-001", "integer overflow", span))?,
+            ),
+            "-" => Value::UInt(
+                a.checked_sub(b)
+                    .ok_or_else(|| err("OMX-RUNTIME-001", "integer overflow", span))?,
+            ),
+            "*" => Value::UInt(
+                a.checked_mul(b)
+                    .ok_or_else(|| err("OMX-RUNTIME-001", "integer overflow", span))?,
+            ),
+            "/" => Value::UInt(a / b),
+            "%" => Value::UInt(a % b),
+            _ => return Err(err("OMX-RUNTIME-003", "binary type error", span)),
+        },
+        (op, Value::Float(a), Value::Float(b)) => match op {
+            "<" => Value::Bool(a < b),
+            ">" => Value::Bool(a > b),
+            "<=" => Value::Bool(a <= b),
+            ">=" => Value::Bool(a >= b),
+            "+" => Value::Float(a + b),
+            "-" => Value::Float(a - b),
+            "*" => Value::Float(a * b),
+            "/" => Value::Float(a / b),
+            _ => return Err(err("OMX-RUNTIME-003", "binary type error", span)),
+        },
         _ => return Err(err("OMX-RUNTIME-003", "binary type error", span)),
     })
 }

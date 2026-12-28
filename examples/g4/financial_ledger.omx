@@ -1,0 +1,161 @@
+// financial_ledger.omx -- apply transactions to an account balance.
+//
+// Demonstrates: an enum whose variants carry Int payloads, match on an
+// enum, a function returning ResultInt (overdrafts are Err, never a
+// negative balance), a struct account with field assignment, Float
+// interest with to_float/to_int, and writing a statement file with
+// write_file/read_file. Fixed filename: "g4_ledger_statement.txt".
+
+struct Account {
+    owner: String,
+    balance_cents: Int
+}
+
+enum Transaction {
+    Deposit(Int),
+    Withdraw(Int),
+    Fee(Int)
+}
+
+fn apply(balance_cents: Int, transaction: Transaction) -> ResultInt {
+    match transaction {
+        Transaction.Deposit(amount) => {
+            let next: ResultInt = Ok(balance_cents + amount);
+            return next;
+        }
+        Transaction.Withdraw(amount) => {
+            if amount > balance_cents {
+                let failure: ResultInt = Err("insufficient funds");
+                return failure;
+            }
+            let next: ResultInt = Ok(balance_cents - amount);
+            return next;
+        }
+        Transaction.Fee(amount) => {
+            if amount > balance_cents {
+                let failure: ResultInt = Err("insufficient funds for fee");
+                return failure;
+            }
+            let next: ResultInt = Ok(balance_cents - amount);
+            return next;
+        }
+    }
+}
+
+fn label(transaction: Transaction) -> String {
+    match transaction {
+        Transaction.Deposit(amount) => {
+            var parts: ListString = [];
+            push_string(parts, "deposit");
+            push_string(parts, int_to_string(amount));
+            return string_join(parts, " ");
+        }
+        Transaction.Withdraw(amount) => {
+            var parts: ListString = [];
+            push_string(parts, "withdraw");
+            push_string(parts, int_to_string(amount));
+            return string_join(parts, " ");
+        }
+        Transaction.Fee(amount) => {
+            var parts: ListString = [];
+            push_string(parts, "fee");
+            push_string(parts, int_to_string(amount));
+            return string_join(parts, " ");
+        }
+    }
+}
+
+fn main() {
+    print("=== Financial Ledger ===");
+
+    var account = Account { owner: "Riyyan", balance_cents: 100000 };
+    print("Account owner:");
+    print(account.owner);
+    print("Opening balance (cents):");
+    print(account.balance_cents);
+
+    // Amounts are in cents. The 500000 withdrawal must be rejected.
+    var amounts: ListInt = [50000, 20000, 2500, 75000, 10000, 500000];
+    var kinds: ListString = [
+        "deposit", "withdraw", "fee", "deposit", "withdraw", "withdraw"
+    ];
+
+    var applied = 0;
+    var rejected = 0;
+    var statement_lines: ListString = [];
+    push_string(statement_lines, "owner,balance_cents_after");
+
+    for i in range(0, len(amounts)) {
+        var transaction = Transaction.Deposit(amounts[i]);
+        if kinds[i] == "withdraw" {
+            transaction = Transaction.Withdraw(amounts[i]);
+        } else if kinds[i] == "fee" {
+            transaction = Transaction.Fee(amounts[i]);
+        }
+
+        match apply(account.balance_cents, transaction) {
+            Ok(new_balance) => {
+                account.balance_cents = new_balance;
+                applied = applied + 1;
+                var parts: ListString = [];
+                push_string(parts, label(transaction));
+                push_string(parts, "balance");
+                push_string(parts, int_to_string(account.balance_cents));
+                print(string_join(parts, " "));
+                var line: ListString = [];
+                push_string(line, account.owner);
+                push_string(line, int_to_string(account.balance_cents));
+                push_string(statement_lines, string_join(line, ","));
+            }
+            Err(message) => {
+                rejected = rejected + 1;
+                print("Rejected transaction:");
+                print(label(transaction));
+                print(message);
+            }
+        }
+    }
+
+    print("Transactions applied:");
+    print(applied);
+    print("Transactions rejected:");
+    print(rejected);
+    print("Closing balance (cents):");
+    print(account.balance_cents);
+
+    // 4% annual interest, computed in Float and truncated back to cents.
+    let interest = to_int(to_float(account.balance_cents) * 0.04);
+    print("One year of interest at 4% (cents):");
+    print(interest);
+    print("Balance with interest (cents):");
+    print(account.balance_cents + interest);
+
+    let path = "g4_ledger_statement.txt";
+    match write_file(path, string_join(statement_lines, "\n")) {
+        Ok(bytes_written) => {
+            print("Statement written to:");
+            print(path);
+            print("Bytes written:");
+            print(bytes_written);
+        }
+        Err(message) => {
+            print("Could not write statement:");
+            print(message);
+        }
+    }
+    match read_file(path) {
+        Ok(contents) => {
+            print("Statement contents:");
+            print(contents);
+            if string_contains(contents, account.owner) {
+                print("Statement mentions the owner: yes");
+            } else {
+                print("Statement mentions the owner: no");
+            }
+        }
+        Err(message) => {
+            print("Could not read statement:");
+            print(message);
+        }
+    }
+}

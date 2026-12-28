@@ -11,3 +11,29 @@ Operators, low to high precedence: ||, &&, == !=, < <= > >=, + -, * / %, unary !
 String literals use JSON escape syntax and must contain Unicode scalar values. Line comments start with //. Identifiers use ASCII letters, digits and underscores, starting with a letter or underscore. Decimal integer literals only.
 
 Execution starts after every function is type-checked. Interpreter execution has a configurable step limit and fixed call depth limit; these are development safeguards, not a secure sandbox. Source processing and string allocation are not comprehensively resource-bounded.
+
+## G4 additions (candidate, PARTIAL)
+
+Types add UInt (checked u64, `42u`; non-negative integer literals adapt
+to expected UInt/Float), Float (f64 IEEE; finite literals; division by
+zero yields inf/NaN; printed with six decimal places, trailing zeros
+trimmed, at least `.0`), List<T>, Map<String,T>, Option<T>,
+Result<T,String>, Array<T,N> for documented scalar/String T, records
+(`struct`) and enums with scalar/String payloads. No implicit numeric
+conversions otherwise; explicit conversion builtins only.
+
+Heap values use the ADR 0003 program arena: no manual free, no null,
+collections/records alias with observable mutation, strings immutable.
+Indexing traps OMX-RUNTIME-004 out of bounds; `get` returns Option.
+Map iteration is insertion order. String length/slicing/indexing are
+Unicode-codepoint based; `string_bytes` is UTF-8 bytes.
+
+`match` (statement and expression) is exhaustiveness-checked for
+Option/Result/enum/Bool; other scrutinees require a wildcard/binding.
+`for x in list`, `for i in range(a,b)`, `break`, `continue`, `else if`,
+field/index assignment (record root must be `var`) are supported.
+Result/Option constructors require an expected type for `None`/`Err`.
+IO builtins: args after `--`, env, read_line, file read/write/append;
+IO failures are Result values. Effects include allocation, mutation,
+input, filesystem and environment. User generics, closures, modules,
+concurrency and networking are deferred to G5.

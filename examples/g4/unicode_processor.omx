@@ -1,0 +1,116 @@
+// unicode_processor.omx -- multilingual text with the string builtins.
+//
+// Demonstrates: Unicode string literals, string_len, string_contains,
+// string_split/string_join, contains_string, get_string with match on
+// OptionString, and a MapStringInt of per-language greeting lengths.
+// Note: string_len reports whatever unit the runtime counts (bytes or
+// characters); this demo prints the reported value without assuming.
+
+fn report(label: String, text: String) {
+    print(label);
+    print(text);
+    print("string_len:");
+    print(string_len(text));
+    let words = string_split(text, " ");
+    print("word count:");
+    print(len(words));
+    print("words joined with ' | ':");
+    print(string_join(words, " | "));
+}
+
+fn main() {
+    print("=== Unicode Processor ===");
+
+    report("English:", "hello world from omnix");
+    report("Accented Latin:", "héllo wörld café résumé");
+    report("Hindi (Devanagari):", "नमस्ते दुनिया");
+    report("Japanese:", "こんにちは 世界");
+    report("Emoji:", "omnix 🚀✨ fast");
+
+    let mixed = "héllo wörld — Omnix 🚀";
+    print("Mixed text:");
+    print(mixed);
+    if string_contains(mixed, "wörld") {
+        print("contains 'wörld': yes");
+    } else {
+        print("contains 'wörld': no");
+    }
+    if string_contains(mixed, "🚀") {
+        print("contains rocket emoji: yes");
+    } else {
+        print("contains rocket emoji: no");
+    }
+    if string_contains(mixed, "goodbye") {
+        print("contains 'goodbye': yes");
+    } else {
+        print("contains 'goodbye': no");
+    }
+
+    // Greetings per language, with lengths stored in a map.
+    var languages: ListString = ["english", "hindi", "japanese", "french"];
+    var greetings: ListString = ["hello", "नमस्ते", "こんにちは", "bonjour"];
+    var lengths = map_string_int();
+    for i in range(0, len(languages)) {
+        map_put(lengths, languages[i], string_len(greetings[i]));
+    }
+
+    print("Greetings:");
+    for i in range(0, len(languages)) {
+        match get_string(greetings, i) {
+            Some(greeting) => {
+                var parts: ListString = [];
+                push_string(parts, languages[i]);
+                push_string(parts, greeting);
+                match map_get(lengths, languages[i]) {
+                    Some(n) => {
+                        push_string(parts, "len");
+                        push_string(parts, int_to_string(n));
+                    }
+                    None => {
+                        push_string(parts, "len unknown");
+                    }
+                }
+                print(string_join(parts, " "));
+            }
+            None => {
+                print("missing greeting");
+            }
+        }
+    }
+
+    if contains_string(greetings, "नमस्ते") {
+        print("Hindi greeting present: yes");
+    } else {
+        print("Hindi greeting present: no");
+    }
+
+    // Splitting on a multi-byte separator and re-joining.
+    let joined = string_join(greetings, " • ");
+    print("All greetings joined:");
+    print(joined);
+    let pieces = string_split(joined, " • ");
+    print("Pieces after splitting again:");
+    print(len(pieces));
+    print("First piece:");
+    print(pieces[0]);
+    print("Last piece:");
+    print(pieces[len(pieces) - 1]);
+
+    // ASCII sanity checks with exact, unit-independent answers.
+    print("string_len of empty string:");
+    print(string_len(""));
+    print("string_len of 'omnix':");
+    print(string_len("omnix"));
+    let digits: OptionString = Some("१२३");
+    match digits {
+        Some(text) => {
+            print("Devanagari digits:");
+            print(text);
+            print("string_len:");
+            print(string_len(text));
+        }
+        None => {
+            print("no digits");
+        }
+    }
+}
