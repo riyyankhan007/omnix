@@ -956,10 +956,13 @@ pub fn build_executable(mir: &MirProgram, out: &Path, opts: &BuildOptions) -> Re
         .unwrap_or(false);
     let mut cmd = std::process::Command::new(&cc);
     if is_cl {
+        // /Fo keeps the runtime object in the unique temp dir; without it
+        // cl writes runtime.obj into the cwd and parallel builds race.
         cmd.arg("/nologo")
             .arg("/O2")
             .arg(&obj_path)
             .arg(&rt_path)
+            .arg(format!("/Fo:{}\\", dir.display()))
             .arg(format!("/Fe:{}", out.display()));
     } else {
         cmd.arg("-O2")
