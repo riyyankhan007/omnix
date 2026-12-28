@@ -10,3 +10,4 @@ path = "src/main.rs"
 
 [dependencies]
 omnix-compiler = { path = "../omnix-compiler" }
+omnix-codegen = { path = "../omnix-codegen" }
