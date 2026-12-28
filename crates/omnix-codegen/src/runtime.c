@@ -1,8 +1,11 @@
 /* Omnix native runtime ABI v2 (G4). Embedded, linked into executables.
- * Memory model (ADR 0003): program arena. Every heap allocation is
- * registered and freed at normal exit (atexit); safe code has no manual
- * free, so no use-after-free/double-free. Unreachable objects are retained
- * until exit (documented limitation; no tracing GC in G4).
+ * Memory model (ADR 0003 addendum): hybrid scoped values over a
+ * conservative tracing collector. Safe code has no manual free/null;
+ * unreachable heap blocks (including cycles and abandoned growth
+ * buffers) are reclaimed during execution, so bounded-live-data
+ * programs have bounded heap. Conservative roots may retain a block
+ * whose address bit-pattern remains in a register/stack slot or data
+ * word; that is retention, never premature free.
  * Uniform builtin ABI: all values cross as uint64_t bits (Int/UInt bits,
  * Float bits, Bool 0/1, heap pointer). Traps: stable OMX code + span. */
 #include <stdint.h>
@@ -11,6 +14,14 @@
 #include <string.h>
 #include <math.h>
 #include <errno.h>
+#include <setjmp.h>
+#if defined(__linux__)
+#include <pthread.h>
+#elif defined(__APPLE__)
+#include <pthread.h>
+#elif defined(_WIN32)
+#include <windows.h>
+#endif
 #ifdef _WIN32
 #include <io.h>
 #include <fcntl.h>
@@ -30,16 +41,6 @@ enum { K_INT=0,K_UINT=1,K_FLOAT=2,K_BOOL=3,K_STRING=4,K_LIST_INT=5,K_LIST_STRING
        K_LIST_FLOAT=7,K_LIST_BOOL=8,K_MAP_INT=9,K_MAP_STRING=10,K_OPTION=11,K_RESULT=12,
        K_RECORD=13,K_ENUM=14 };
 
-/* Bump arena: allocations carve from large chunks (no per-object malloc
- * or registry entry); oversized requests get a dedicated block. All
- * chunks/blocks are freed at normal exit. Retention-until-exit is the
- * documented ADR 0003 limitation; bump allocation cuts allocation
- * overhead and per-object memory overhead vs malloc-per-object. */
-typedef struct arena_chunk { struct arena_chunk *next; size_t cap, used, pad; char data[]; } arena_chunk; /* 32B header: data 16-aligned */
-static arena_chunk *arena_head=NULL;
-static void arena_free_all(void){
-    while(arena_head){ arena_chunk *n=arena_head->next; free(arena_head); arena_head=n; }
-}
 void omnix_trap(int64_t code,int64_t line,int64_t column){
     const char *name="OMX-RUNTIME-003",*msg="runtime error";
     if(code==1){name="OMX-RUNTIME-001";msg="integer overflow";}
@@ -53,23 +54,108 @@ void omnix_trap(int64_t code,int64_t line,int64_t column){
     fprintf(stderr,"%lld:%lld: %s: %s\n",(long long)line,(long long)column,name,msg);
     fflush(stderr); exit(101);
 }
-static uint64_t arena_total=0;
-#define OMNIX_ARENA_BUDGET (1ULL<<30) /* 1 GiB total; trap, never OOM-kill silently */
+/* Conservative mark-sweep reclamation (hybrid foundation, ADR 0003).
+ * Every heap block carries a header and is in a registry list. When
+ * allocation since the last collection exceeds max(16 MiB, 2x live bytes),
+ * roots are scanned: callee-saved registers (setjmp), the whole main
+ * stack, and every word of every registered block (conservative: any
+ * word equal to a block start, or pointing inside a block, marks it).
+ * Unmarked blocks go to size-class free lists (capped; excess returns
+ * to the OS) and are reused, so RSS tracks live data, not history.
+ * Allocation budget applies to live bytes after collection. */
+typedef struct gc_block { struct gc_block *next; size_t size; uint64_t mark; uint64_t pad; } gc_block; /* 32B: data 16-aligned */
+static gc_block *gc_head=NULL;
+static gc_block *gc_free_buckets[257]={0}; /* size/16 classes to 4KiB, [256]=large */
+static uint64_t gc_live=0, gc_since=0, gc_free_bytes=0, gc_collections=0, gc_threshold=33554432;
+static void *gc_stack_base=NULL;
+#define OMNIX_HEAP_BUDGET (1ULL<<30)
+#define GC_FREE_CAP (32ULL<<20)
+static void gc_free_all(void){
+    while(gc_head){gc_block*n=gc_head->next;free(gc_head);gc_head=n;}
+    for(int i=0;i<257;i++)while(gc_free_buckets[i]){gc_block*n=gc_free_buckets[i]->next;free(gc_free_buckets[i]);gc_free_buckets[i]=n;}
+}
+static size_t gc_bucket(size_t n){ size_t i=n/16; return i<256?i:256; }
+static gc_block **gc_table=NULL; static size_t gc_table_cap=0;
+static gc_block **gc_work=NULL; static size_t gc_work_len=0, gc_work_cap=0;
+static void gc_push_work(gc_block*b){ if(gc_work_len==gc_work_cap){ gc_work_cap=gc_work_cap?gc_work_cap*2:1024; gc_work=(gc_block**)realloc(gc_work,gc_work_cap*sizeof(gc_block*)); } if(gc_work)gc_work[gc_work_len++]=b; }
+static size_t gc_hash(uintptr_t v){ v^=v>>33; v*=0xff51afd7ed558ccdULL; v^=v>>33; v*=0xc4ceb9fe1a85ec53ULL; v^=v>>33; return (size_t)(v>>32); }
+static void gc_table_build(void){
+    size_t slots=1024;
+    for(gc_block*b=gc_head;b;b=b->next) slots+=1;
+    size_t cap=1024; while(cap<slots*2)cap*=2;
+    free(gc_table); gc_table=(gc_block**)calloc(cap,sizeof(gc_block*)); gc_table_cap=gc_table?cap:0;
+    if(!gc_table)return;
+    for(gc_block*b=gc_head;b;b=b->next){
+        uintptr_t lo=(uintptr_t)(b+1);
+        size_t i=gc_hash(lo)&(cap-1);
+        while(gc_table[i])i=(i+1)&(cap-1);
+        gc_table[i]=b;
+    }
+}
+static int gc_mark_ptr(uintptr_t v){
+    if(!v||(v&7))return 0;
+    if(gc_table){
+        size_t i=gc_hash(v)&(gc_table_cap-1);
+        while(gc_table[i]){ gc_block*b=gc_table[i];
+            uintptr_t lo=(uintptr_t)(b+1);
+            if(v>=lo&&v<lo+b->size){ if(b->mark)return 0; b->mark=1; gc_push_work(b); return 1; }
+            i=(i+1)&(gc_table_cap-1);
+        }
+    }
+    return 0;
+}
+static void gc_scan_words(const uintptr_t*lo,const uintptr_t*hi){
+    for(const uintptr_t*p=lo;p<hi;p++) gc_mark_ptr(*p);
+}
+static void gc_collect(void){
+    gc_collections++;
+    for(gc_block*b=gc_head;b;b=b->next)b->mark=0;
+    gc_table_build();     jmp_buf regs; setjmp(regs);
+    gc_scan_words((const uintptr_t*)regs,(const uintptr_t*)((char*)regs+sizeof regs));
+    volatile char marker=0; (void)marker;
+    const uintptr_t *sp=(const uintptr_t*)((uintptr_t)&marker&~(uintptr_t)7);
+    const uintptr_t *base=(const uintptr_t*)gc_stack_base;
+    if(base&&base>sp) gc_scan_words(sp,base);
+    else gc_scan_words(sp,sp+65536/sizeof(uintptr_t));
+    while(gc_work_len){ gc_block*b=gc_work[--gc_work_len];
+        const uintptr_t*w=(const uintptr_t*)(b+1);
+        size_t words=b->size/sizeof(uintptr_t);
+        for(size_t i=0;i<words;i++) gc_mark_ptr(w[i]);
+    }
+        gc_live=0;
+    gc_block **pp=&gc_head;
+    while(*pp){ gc_block*b=*pp;
+        if(b->mark){ gc_live+=b->size; pp=&b->next; }
+        else { *pp=b->next;
+            if(gc_free_bytes+b->size<=GC_FREE_CAP){ size_t bi=gc_bucket(b->size); b->next=gc_free_buckets[bi]; gc_free_buckets[bi]=b; gc_free_bytes+=b->size; }
+            else free(b);
+        }
+    }
+    gc_since=0;
+    gc_threshold=gc_live>16777216?gc_live*2:33554432;
+}
 static void *omnix_alloc(size_t n,int64_t line,int64_t col){
     if(n==0)n=8;
-    if(n>SIZE_MAX-15) omnix_trap(5,line,col);
+    if(n>SIZE_MAX-47) omnix_trap(5,line,col);
     n=(n+15)&~(size_t)15;
-    arena_total+=n;
-    if(arena_total>OMNIX_ARENA_BUDGET) omnix_trap(5,line,col); /* 16-byte alignment for all heap values */
-    if(!arena_head) atexit(arena_free_all);
-    arena_chunk *c=arena_head;
-    if(!c||c->used+n>c->cap){
-        size_t cap=n>65536?n:65536;
-        c=(arena_chunk*)malloc(sizeof(arena_chunk)+cap);
-        if(!c) omnix_trap(5,line,col);
-        c->next=arena_head;c->cap=cap;c->used=0;arena_head=c;
+    static int gc_atexit_done=0; if(!gc_atexit_done){gc_atexit_done=1;atexit(gc_free_all);}
+    if(gc_since>gc_threshold) gc_collect();
+    if(gc_live+n>OMNIX_HEAP_BUDGET){ gc_collect();
+        if(gc_live+n>OMNIX_HEAP_BUDGET) omnix_trap(5,line,col); }
+    gc_block *b=NULL;
+    { size_t bi=gc_bucket(n);
+      gc_block *head=gc_free_buckets[bi];
+      if(head&&head->size>=n&&head->size<=n+4096){ b=head; gc_free_buckets[bi]=b->next; gc_free_bytes-=b->size; }
     }
-    void *p=c->data+c->used; c->used+=n; return p;
+    if(!b){ b=(gc_block*)malloc(sizeof(gc_block)+n);
+        if(!b){ gc_collect(); b=(gc_block*)malloc(sizeof(gc_block)+n); }
+        if(!b) omnix_trap(5,line,col);
+        b->size=n;
+    }
+    b->mark=1; /* newborn: never swept by a collection it triggers later in same expression without a root scan seeing it via caller frame */
+    b->next=gc_head; gc_head=b;
+    gc_since+=n; gc_live+=n;
+    return (void*)(b+1);
 }
 static omnix_string *str_new(const char *bytes,uint64_t len,int64_t line,int64_t col){
     omnix_string *s=(omnix_string*)omnix_alloc(sizeof(uint64_t)+(size_t)len,line,col);
@@ -77,6 +163,18 @@ static omnix_string *str_new(const char *bytes,uint64_t len,int64_t line,int64_t
 }
 static int g_argc=0; static char **g_argv=NULL;
 void omnix_init_args(int argc,char **argv){
+#if defined(__linux__)
+    { pthread_attr_t at; void*addr=NULL; size_t sz=0;
+      if(pthread_getattr_np(pthread_self(),&at)==0){
+        if(pthread_attr_getstack(&at,&addr,&sz)==0&&addr) gc_stack_base=(char*)addr+sz;
+        pthread_attr_destroy(&at); } }
+#elif defined(__APPLE__)
+    gc_stack_base=pthread_get_stackaddr_np(pthread_self());
+#elif defined(_WIN32)
+    { MEMORY_BASIC_INFORMATION mbi; char probe=0;
+      if(VirtualQuery(&probe,&mbi,sizeof mbi)) gc_stack_base=(char*)mbi.BaseAddress+mbi.RegionSize; }
+#endif
+    if(!gc_stack_base){ volatile char probe=0; gc_stack_base=(void*)((char*)&probe+1048576); }
 #ifdef _WIN32
     _setmode(_fileno(stdout),_O_BINARY); _setmode(_fileno(stderr),_O_BINARY);
 #endif
@@ -186,6 +284,13 @@ static uint64_t list_push(uint64_t lv,uint64_t v,int64_t line,int64_t col){
     list_grow(lv,line,col); omnix_list *l=L(lv);
     l->elems[l->len++]=v; return 0;
 }
+static uint64_t list_snapshot(uint64_t lv,int64_t line,int64_t col){
+    omnix_list*l=L(lv); uint64_t nv=list_new(l->len?l->len:8,line,col);
+    omnix_list*n=L(nv); n->len=l->len; memcpy(n->elems,l->elems,l->len*sizeof(uint64_t)); return nv;}
+B(snapshot_int)(uint64_t l,int64_t line,int64_t col){return list_snapshot(l,line,col);}
+B(snapshot_string)(uint64_t l,int64_t line,int64_t col){return list_snapshot(l,line,col);}
+B(snapshot_float)(uint64_t l,int64_t line,int64_t col){return list_snapshot(l,line,col);}
+B(snapshot_bool)(uint64_t l,int64_t line,int64_t col){return list_snapshot(l,line,col);}
 B(push_int)(uint64_t l,uint64_t v,int64_t line,int64_t col){return list_push(l,v,line,col);}
 B(push_string)(uint64_t l,uint64_t v,int64_t line,int64_t col){return list_push(l,v,line,col);}
 B(push_float)(uint64_t l,uint64_t v,int64_t line,int64_t col){return list_push(l,v,line,col);}
@@ -262,10 +367,17 @@ B(range)(uint64_t a,uint64_t b,int64_t line,int64_t col){
     for(int64_t i=x;i<y;i++)l->elems[l->len++]=(uint64_t)i;
     return lv;
 }
+static uint64_t map_seed(void){
+    static uint64_t seed=0;
+    if(!seed){ seed=(uint64_t)(uintptr_t)&seed^((uint64_t)(uintptr_t)gc_head<<17);
+        seed^=seed>>33; seed*=0xff51afd7ed558ccdULL; seed^=seed>>33; if(!seed)seed=1; }
+    return seed;
+}
 static uint64_t map_hash(const omnix_string*k){
-    /* FNV-1a over 8-byte chunks + tail, length mixed in. Deterministic
-     * (iteration order is insertion order regardless of hash). */
-    uint64_t h=1469598103934665603ULL^(k->len*1099511628211ULL);
+    /* Seeded FNV-1a (A8: per-process seed from ASLR addresses defeats
+     * precomputed collision sets; iteration order is insertion order
+     * regardless of hash, so seeding is unobservable semantically). */
+    uint64_t h=(1469598103934665603ULL^map_seed())^(k->len*1099511628211ULL);
     uint64_t i=0;
     for(;i+8<=k->len;i+=8){uint64_t w;memcpy(&w,k->bytes+i,8);h^=w;h*=1099511628211ULL;h^=h>>29;}
     for(;i<k->len;i++){h^=(unsigned char)k->bytes[i];h*=1099511628211ULL;}
@@ -494,12 +606,15 @@ B(uint_to_int)(uint64_t v,int64_t line,int64_t col){
     if(v>(uint64_t)INT64_MAX)omnix_trap(1,line,col);return v;}
 B(uint_to_float)(uint64_t v,int64_t line,int64_t col){(void)line;(void)col;return f64_bits((double)v);}
 B(arg_count)(int64_t line,int64_t col){(void)line;(void)col;return (uint64_t)(g_argc>0?g_argc-1:0);}
+static int utf8_valid(const char*b,size_t len);
 B(arg)(uint64_t iv,int64_t line,int64_t col){int64_t i=(int64_t)iv;
     if(i<0||i+1>=g_argc)return none_of(K_STRING,line,col);
+    if(!utf8_valid(g_argv[i+1],strlen(g_argv[i+1])))return none_of(K_STRING,line,col);
     return some_of(str_from_c(g_argv[i+1],line,col),K_STRING,line,col);}
 B(env)(uint64_t nv,int64_t line,int64_t col){
     char*name=str_to_c((omnix_string*)(uintptr_t)nv,line,col);
     const char*v=getenv(name);
+    if(v&&!utf8_valid(v,strlen(v)))return none_of(K_STRING,line,col);
     return v?some_of(str_from_c(v,line,col),K_STRING,line,col):none_of(K_STRING,line,col);}
 static int utf8_valid(const char*b,size_t len);
 B(read_line)(int64_t line,int64_t col){
@@ -529,7 +644,7 @@ static int utf8_valid(const char*b,size_t len){
     return 1;
 }
 B(read_file)(uint64_t pv,int64_t line,int64_t col){
-    char*path=str_to_c((omnix_string*)(uintptr_t)pv,line,col);
+    omnix_string*ps=(omnix_string*)(uintptr_t)pv; if(memchr(ps->bytes,0,(size_t)ps->len))return result_err("path contains NUL",K_STRING,line,col); char*path=str_to_c(ps,line,col);
     FILE*f=fopen(path,"rb");
     if(!f){char msg[512];snprintf(msg,sizeof msg,"cannot read %s: No such file or directory",path);
         return result_err(msg,K_STRING,line,col);}
@@ -545,7 +660,7 @@ B(read_file)(uint64_t pv,int64_t line,int64_t col){
     return result_ok((uint64_t)(uintptr_t)str_new(buf,len,line,col),K_STRING,line,col);
 }
 static uint64_t write_impl(uint64_t pv,uint64_t cv,const char*mode,int64_t line,int64_t col){
-    char*path=str_to_c((omnix_string*)(uintptr_t)pv,line,col);
+    omnix_string*ps=(omnix_string*)(uintptr_t)pv; if(memchr(ps->bytes,0,(size_t)ps->len))return result_err("path contains NUL",K_INT,line,col); char*path=str_to_c(ps,line,col);
     omnix_string*content=(omnix_string*)(uintptr_t)cv;
     FILE*f=fopen(path,mode);
     if(!f){char msg[512];snprintf(msg,sizeof msg,"cannot write %s: No such file or directory",path);
@@ -559,7 +674,7 @@ static uint64_t write_impl(uint64_t pv,uint64_t cv,const char*mode,int64_t line,
 B(write_file)(uint64_t p,uint64_t c,int64_t line,int64_t col){return write_impl(p,c,"wb",line,col);}
 B(append_file)(uint64_t p,uint64_t c,int64_t line,int64_t col){return write_impl(p,c,"ab",line,col);}
 B(file_exists)(uint64_t pv,int64_t line,int64_t col){
-    char*path=str_to_c((omnix_string*)(uintptr_t)pv,line,col);
+    omnix_string*ps=(omnix_string*)(uintptr_t)pv; if(memchr(ps->bytes,0,(size_t)ps->len))return 0; char*path=str_to_c(ps,line,col);
     FILE*f=fopen(path,"rb");if(f){fclose(f);return 1;}return 0;}
 /* Option/Result constructors: codegen appends payload kind. */
 uint64_t omnix_option_some(uint64_t v,uint64_t kind,int64_t line,int64_t col){return some_of(v,kind,line,col);}

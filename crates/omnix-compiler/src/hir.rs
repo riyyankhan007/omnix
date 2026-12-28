@@ -2,7 +2,8 @@
 use crate::builtins;
 use crate::diagnostics::{Diagnostic, Result, Span};
 use crate::syntax::{
-    EnumDecl, Expr, ExprKind, Pattern, Program, Stmt, StmtKind, StructDecl, Ty, Value,
+    ContractObligation, EnumDecl, Expr, ExprKind, Pattern, Program, Stmt, StmtKind, StructDecl, Ty,
+    Value,
 };
 use std::collections::{BTreeSet, HashMap};
 
@@ -108,6 +109,7 @@ pub struct HirFunction {
     pub locals: Vec<LocalDecl>,
     pub body: Vec<HirStmt>,
     pub effects: BTreeSet<&'static str>,
+    pub contracts: Vec<ContractObligation>,
 }
 #[derive(Clone, Debug)]
 pub struct HirProgram {
@@ -1507,6 +1509,7 @@ pub fn check(prog: &Program) -> Result<HirProgram> {
             locals: c.locals,
             body,
             effects: c.effects,
+            contracts: f.contracts.clone(),
         });
     }
     // EFF-01 transitive fixpoint.

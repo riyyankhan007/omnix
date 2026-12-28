@@ -50,3 +50,24 @@ in place (no retained slot array per remove), empty-string concat
 identity. Retention-until-exit remains: bounded-live-data programs
 still grow O(total allocated) until budget trap. Compile-fail/memory
 tests: differential_g4 contract/bounds cases + deep-nesting regression.
+
+## Addendum 2 — 28 Dec 2026 (founder P0: reclamation not deferred)
+
+Decision revised: hybrid scoped values over a conservative tracing
+collector in the native runtime (no manual free/null in safe code).
+Every heap block is registered; when allocation since the last
+collection exceeds max(32 MiB, 2x live), roots (callee-saved registers
+via setjmp, main-thread stack) and marked heap words are scanned,
+unreachable blocks (including cycles and abandoned growth buffers)
+are reclaimed to size-class free lists (32 MiB cap, excess to OS).
+Allocation budget (1 GiB) applies to live bytes after collection.
+Bounded-live-data programs therefore have bounded heap: string churn
+2M iterations peaks ~5.4 MiB RSS (was ~158 MiB arena); stress program
+RSS flat ~56.8 MiB at 500k iterations. Limitations: conservative roots
+may retain blocks whose address pattern remains in a register/stack
+slot/data word (retention, never premature free); interior pointers
+are not roots (compiler/runtime never store them across allocation);
+single-threaded; pauses proportional to registry size. MIR interpreter
+uses Rc (cycles in interpreter values are not constructible in G4
+types); Python oracle uses host GC. Ownership/borrowing remains a
+possible future refinement, not a prerequisite for bounded memory.

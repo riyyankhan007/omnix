@@ -33,7 +33,7 @@ def run(cmd, cwd):
     m=re.search(r"(OMX-[A-Z]+-\d+)",r.stderr)
     return (r.returncode==0,r.stdout,m.group(1) if r.returncode else None)
 def main():
-    cases=[(p.stem,p.read_bytes()) for p in sorted((ROOT/"examples/g4").glob("*.omx"))]
+    cases=[(p.stem,p.read_bytes()) for p in sorted((ROOT/"examples/g4").glob("*.omx")) if p.stem!="stress_bounded"]  # long-running stress, verified by scripts/stress_memory.py
     cases+=[(n,s.encode()) for n,s in CASES]
     failures=[]
     with tempfile.TemporaryDirectory() as td:
@@ -43,7 +43,7 @@ def main():
             env=dict(os.environ); env["PYTHONPATH"]=str(ROOT)
             r=subprocess.run([sys.executable,"-m","omnix","run",str(path)],capture_output=True,text=True,encoding="utf-8",timeout=60,cwd=d,env={**env,"PYTHONIOENCODING":"utf-8"})
             m=re.search(r"(OMX-[A-Z]+-\d+)",r.stderr)
-            py=(r.returncode==0,r.stdout,m.group(1) if r.returncode else None)
+            py=(r.returncode==0,r.stdout,(m.group(1) if m else r.stderr[:120]) if r.returncode else None)
             rs=run([str(RUST),"run",str(path)],d)
             if py!=rs:
                 failures.append((name,f"oracle={py!r} mir={rs!r}")); continue

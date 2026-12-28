@@ -506,6 +506,7 @@ pub fn deserialize(bytes: &[u8]) -> Result<MirProgram> {
             locals,
             blocks,
             effects,
+            contracts: Vec::new(), // serialized IR v2 carries no contracts; verifier treats absence as unverified
         });
     }
     let nstructs = r.usize_cap(10_000, "struct")?;

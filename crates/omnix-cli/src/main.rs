@@ -16,7 +16,27 @@ fn fail(d: &Diagnostic, json: bool, file: &str) -> ExitCode {
     ExitCode::from(1)
 }
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let raw_args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    let mut args: Vec<String> = Vec::new();
+    let mut prog_args_os: Vec<Option<String>> = Vec::new();
+    let mut seen_dashdash = false;
+    for a in &raw_args {
+        if seen_dashdash {
+            prog_args_os.push(a.to_str().map(|s| s.to_string()));
+            args.push(a.to_string_lossy().into_owned());
+        } else if a == "--" {
+            seen_dashdash = true;
+            args.push("--".into());
+        } else {
+            match a.to_str() {
+                Some(s) => args.push(s.to_string()),
+                None => {
+                    eprintln!("omnix-rs: OMX-CLI-001: argument is not valid UTF-8");
+                    return ExitCode::from(1);
+                }
+            }
+        }
+    }
     let json = args.iter().any(|a| a == "--json");
     let mut cmd: Option<String> = None;
     let mut file: Option<String> = None;
@@ -26,12 +46,10 @@ fn main() -> ExitCode {
     let mut output: Option<String> = None;
     let mut target: Option<String> = None;
     let mut i = 0;
-    let mut prog_args: Vec<String> = Vec::new();
     let parse_pos = |v: &str| -> Option<u64> { v.parse::<u64>().ok().filter(|x| *x > 0) };
     while i < args.len() {
         match args[i].as_str() {
             "--" => {
-                prog_args = args[i + 1..].to_vec();
                 break;
             }
             "--json" => {}
@@ -190,16 +208,20 @@ fn main() -> ExitCode {
                         .iter()
                         .map(|i| format!("{:?}", f.locals[*i].ty.name()))
                         .collect();
+                    let contracts: Vec<String> = f.contracts.iter().map(|c| format!(
+                        "{{\"kind\": {:?}, \"expr\": {:?}, \"type\": {:?}, \"line\": {}, \"column\": {}, \"enforcement\": {:?}, \"status\": \"MONITORED\"}}",
+                        c.kind, c.expr, c.ty.name(), c.span.line, c.span.column, c.enforcement)).collect();
                     format!(
-                        "{{\"name\": {:?}, \"params\": [{}], \"result\": {:?}, \"effects\": {:?}}}",
+                        "{{\"name\": {:?}, \"params\": [{}], \"result\": {:?}, \"effects\": {:?}, \"contracts\": [{}]}}",
                         f.name,
                         params.join(","),
                         f.result.name(),
-                        f.effects.iter().collect::<Vec<_>>()
+                        f.effects.iter().collect::<Vec<_>>(),
+                        contracts.join(",")
                     )
                 })
                 .collect();
-            println!("{{\"schema_version\": 1, \"ir_version\": {}, \"verified\": \"mir-verifier\", \"functions\": [{}], \"unverified_assumptions\": [\"no mathematical proof claimed\", \"arena retention until exit\", \"runtime IO errors are values, not proofs\"]}}",
+            println!("{{\"schema_version\": 1, \"ir_version\": {}, \"verified\": \"mir-verifier\", \"functions\": [{}], \"unverified_assumptions\": [\"no mathematical proof claimed\", \"conservative GC may retain blocks whose address pattern remains in roots\", \"runtime IO errors are values, not proofs\"]}}",
                 mir_prog.version, funcs.join(","));
         } else {
             print!(
@@ -276,7 +298,7 @@ fn main() -> ExitCode {
         Ok(v) => v,
         Err(d) => return fail(&d, json, &file),
     };
-    interp.args = prog_args;
+    interp.args = prog_args_os;
     match interp.run_main() {
         Ok(()) => {
             for line in &interp.output {

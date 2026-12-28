@@ -77,3 +77,37 @@ fn effects_include_io() {
     .unwrap();
     assert!(mir.functions[0].effects.contains("filesystem"));
 }
+#[test]
+fn for_in_snapshot_semantics_qa_d3() {
+    // Popping the source during iteration must not affect the snapshot.
+    let src = "fn main(){var xs=[1,2,3,4,5];var total=0;for x in xs{total=total+x;let p=pop_int(xs);}print(total);print(len(xs));}";
+    assert_eq!(out(src), vec!["15", "0"]);
+}
+#[test]
+fn contract_obligations_preserved_in_mir() {
+    let src = "fn withdraw(balance:Int,amount:Int)->Int requires amount>0 ensures result>=0 ensures result==balance-amount {return balance-amount;} fn main(){print(withdraw(10,3));}";
+    let (_, mir) = compile(src, &Limits::default()).unwrap();
+    let f = mir.functions.iter().find(|f| f.name == "withdraw").unwrap();
+    assert_eq!(f.contracts.len(), 3);
+    assert_eq!(f.contracts[0].kind, "requires");
+    assert!(f
+        .contracts
+        .iter()
+        .all(|c| c.enforcement == "runtime-checked"));
+    assert_eq!(out(src), vec!["7"]);
+    assert_eq!(
+        run(
+            "fn w(b:Int,a:Int)->Int requires a>0 {return b-a;} fn main(){print(w(1,0));}",
+            &Limits::default(),
+            100000
+        )
+        .unwrap_err()
+        .code,
+        "OMX-CONTRACT-001"
+    );
+}
+#[test]
+fn map_aliases_qa_d8() {
+    let src = "fn main(){var m=map_string_string();map_put(m,\"a\",\"b\");print(contains(m,\"a\"));print(map_contains(m,\"a\"));match map_remove(m,\"a\"){Some(v)=>{print(v);}None=>{print(\"none\");}}print(map_len(m));}";
+    assert_eq!(out(src), vec!["true", "true", "b", "0"]);
+}

@@ -82,6 +82,20 @@ pub fn verify(p: &MirProgram) -> Result<()> {
                 return Err(err("param local marked mutable/temp", f.span));
             }
         }
+        for c in &f.contracts {
+            if !matches!(c.kind, "requires" | "ensures")
+                || c.ty != Ty::Bool
+                || c.enforcement != "runtime-checked"
+                || c.expr.is_empty()
+            {
+                return Err(err("invalid contract obligation in IR", c.span));
+            }
+        }
+        for l in &f.locals {
+            if matches!(l.ty, Ty::ArrayInt(0) | Ty::ArrayString(0)) {
+                return Err(err("fixed array length must be positive", f.span));
+            }
+        }
         for (i, l) in f.locals.iter().enumerate() {
             if l.param && !seen.contains(&i) {
                 return Err(err("local flagged param but not in params", f.span));
@@ -134,6 +148,29 @@ fn verify_fn(
             reachable[b] = true;
             if let Some(t) = &f.blocks[b].term {
                 stack.extend(successors(t));
+            }
+        }
+    }
+    // B4: terminator targets validated in ALL blocks, reachable or not;
+    // malformed unreachable CFG must not reach codegen/interp.
+    for b in &f.blocks {
+        if let Some(t) = &b.term {
+            for s in successors(t) {
+                if s >= n {
+                    return Err(err("block target out of range", b.span));
+                }
+            }
+            if let Terminator::Branch { cond, .. } = t {
+                match f.locals.get(*cond) {
+                    Some(l) if l.ty == Ty::Bool => {}
+                    _ => return Err(err("branch condition not Bool local", b.span)),
+                }
+            }
+            if let Terminator::Return(Some(v)) = t {
+                match f.locals.get(*v) {
+                    Some(l) if l.ty == f.result => {}
+                    _ => return Err(err("return local type mismatch", b.span)),
+                }
             }
         }
     }

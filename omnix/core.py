@@ -24,7 +24,7 @@ class Token:
         raise OmnixError(f"{self.line}:{self.col}: {message}", code=code,
                          line=self.line, column=self.col)
 
-PATTERN = re.compile(r'(?P<space>\s+)|(?P<comment>//[^\n]*)|(?P<string>"(?:[^"\\\n\r]|\\.)*")|(?P<float>[0-9]+\.[0-9]+(?:[eE][+-]?[0-9]+)?)|(?P<uint>[0-9]+u)|(?P<int>[0-9]+)|(?P<id>[A-Za-z_][A-Za-z_0-9]*)|(?P<op>->|=>|==|!=|<=|>=|&&|\|\||[{}()\[\].:;,=+*/%<>!\-])')
+PATTERN = re.compile(r'(?P<space>[ \t\n\r\f\v]+)|(?P<comment>//[^\n]*)|(?P<string>"(?:[^"\\\n\r]|\\.)*")|(?P<float>[0-9]+\.[0-9]+(?:[eE][+-]?[0-9]+)?)|(?P<uint>[0-9]+u)|(?P<int>[0-9]+)|(?P<id>[A-Za-z_][A-Za-z_0-9]*)|(?P<op>->|=>|==|!=|<=|>=|&&|\|\||[{}()\[\].:;,=+*/%<>!\-])')
 KEYWORDS = set("fn let var if else while return true false struct enum match for in break continue".split())
 TYPES = {"Int","UInt","Float","Bool","String","Unit","ListInt","ListString","ListFloat","ListBool",
 "MapStringInt","MapStringString","OptionInt","OptionString","OptionFloat","OptionBool",
@@ -63,7 +63,7 @@ BUILTINS = {}
 def _b(name,params,result): BUILTINS[name]=(params,result)
 for _n,_p,_r in [
  ("assert",["Bool"],"Unit"),("list_int",[],"ListInt"),("list_string",[],"ListString"),("list_float",[],"ListFloat"),("list_bool",[],"ListBool"),
- ("map_string_int",[],"MapStringInt"),("map_string_string",[],"MapStringString"),("range",["Int","Int"],"ListInt"),
+ ("map_string_int",[],"MapStringInt"),("map_string_string",[],"MapStringString"),("range",["Int","Int"],"ListInt"),("snapshot_int",["ListInt"],"ListInt"),("snapshot_string",["ListString"],"ListString"),("snapshot_float",["ListFloat"],"ListFloat"),("snapshot_bool",["ListBool"],"ListBool"),
  ("push_int",["ListInt","Int"],"Unit"),("push_string",["ListString","String"],"Unit"),
  ("push_float",["ListFloat","Float"],"Unit"),("push_bool",["ListBool","Bool"],"Unit"),
  ("pop_int",["ListInt"],"OptionInt"),("pop_string",["ListString"],"OptionString"),
@@ -106,10 +106,10 @@ ALIASES = {
  ("remove",("ListInt","Int")):"remove_int",("remove",("ListString","Int")):"remove_string",
  ("sort",("ListInt",)):"sort_int",("sort",("ListString",)):"sort_string",
  ("contains",("ListInt","Int")):"contains_int",("contains",("ListString","String")):"contains_string",
- ("contains",("MapStringInt","String")):"map_contains_int",("contains",("String","String")):"str_contains",
+ ("contains",("MapStringInt","String")):"map_contains_int",("contains",("MapStringString","String")):"map_contains_string",("contains",("String","String")):"str_contains",
  ("map_put",("MapStringInt","String","Int")):"map_put_int",("map_put",("MapStringString","String","String")):"map_put_string",
  ("map_get",("MapStringInt","String")):"map_get_int",("map_get",("MapStringString","String")):"map_get_string",
- ("map_contains",("MapStringInt","String")):"map_contains_int",
+ ("map_contains",("MapStringInt","String")):"map_contains_int",("map_contains",("MapStringString","String")):"map_contains_string",("map_remove",("MapStringInt","String")):"map_remove_int",("map_remove",("MapStringString","String")):"map_remove_string",("map_len",("MapStringInt",)):"map_len_int",("map_len",("MapStringString",)):"map_len_string",("remove",("MapStringInt","String")):"map_remove_int",("remove",("MapStringString","String")):"map_remove_string",
  ("map_keys",("MapStringInt",)):"map_keys_int",("map_keys",("MapStringString",)):"map_keys_string",
  ("string_len",("String",)):"str_len",("string_bytes",("String",)):"str_bytes",
  ("string_slice",("String","Int","Int")):"str_slice",("string_contains",("String","String")):"str_contains",
@@ -823,7 +823,7 @@ class Runtime:
         if name=="str_join": return a[1].join(a[0])
         if name=="str_upper": return "".join(chr(ord(c)-32) if "a"<=c<="z" else c for c in a[0])
         if name=="str_lower": return "".join(chr(ord(c)+32) if "A"<=c<="Z" else c for c in a[0])
-        if name=="str_trim": return a[0].strip(" \t\n\r")
+        if name=="str_trim": return a[0].strip(" \t\n\r\x0b\x0c\x85\xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000")
         if name=="str_get": return some(a[0][a[1]]) if 0<=a[1]<len(a[0]) else ("None",)
         if name=="str_cmp": return (a[0]>a[1])-(a[0]<a[1])
         if name=="int_to_string": return str(a[0])
@@ -831,12 +831,12 @@ class Runtime:
         if name=="float_to_string": return format_float(a[0])
         if name=="bool_to_string": return str(a[0]).lower()
         if name=="string_to_int":
-            v=a[0].strip()
+            v=a[0].strip(" \t\n\r")
             if not re.fullmatch(r"[+-]?[0-9]+",v): return err(f"invalid integer: {a[0]}")
             n=int(v)
             return ok(n) if MIN<=n<=MAX else err(f"invalid integer: {a[0]}")
         if name=="string_to_float":
-            v=a[0].strip()
+            v=a[0].strip(" \t\n\r")
             if not re.fullmatch(r"[+-]?([0-9]+(\.[0-9]*)?|\.[0-9]+)([eE][+-]?[0-9]+)?",v): return err(f"invalid float: {a[0]}")
             n=float(v)
             return ok(n) if math.isfinite(n) else err(f"invalid float: {a[0]}")
@@ -852,13 +852,22 @@ class Runtime:
             if a[0][1]>MAX: t.fail("UInt to Int conversion out of range",code="OMX-RUNTIME-001")
             return a[0][1]
         if name=="uint_to_float": return float(a[0][1])
+        if name in ("snapshot_int","snapshot_string","snapshot_float","snapshot_bool"): return list(a[0])
         if name=="arg_count": return len(self.args)
         if name=="arg": return some(self.args[a[0]]) if 0<=a[0]<len(self.args) else ("None",)
-        if name=="env": return some(os.environ[a[0]]) if a[0] in os.environ else ("None",)
+        if name=="env":
+            v=os.environb.get(a[0].encode())
+            if v is None: return ("None",)
+            try: return some(v.decode("utf-8"))
+            except UnicodeDecodeError: return ("None",)
         if name=="read_line":
-            line=sys.stdin.readline()
-            return some(line.rstrip("\r\n")) if line else ("None",)
+            raw=sys.stdin.buffer.readline()
+            if not raw: return ("None",)
+            try: line=raw.decode("utf-8")
+            except UnicodeDecodeError: return ("None",)
+            return some(line.rstrip("\r\n"))
         if name=="read_file":
+            if "\x00" in a[0]: return err("path contains NUL")
             try:
                 with open(a[0],"rb") as f: data=f.read()
             except OSError:
@@ -866,13 +875,14 @@ class Runtime:
             try: return ok(data.decode("utf-8"))
             except UnicodeDecodeError: return err(f"file is not valid UTF-8: {a[0]}")
         if name in ("write_file","append_file"):
+            if "\x00" in a[0]: return err("path contains NUL")
             try:
                 with open(a[0],"wb" if name=="write_file" else "ab") as f:
                     f.write(a[1].encode("utf-8"))
                 return ok(len(a[1].encode("utf-8")))
             except OSError:
                 return err(f"cannot write {a[0]}: No such file or directory")
-        if name=="file_exists": return os.path.exists(a[0])
+        if name=="file_exists": return False if "\x00" in a[0] else os.path.exists(a[0])
         t.fail(f"unknown builtin {name}",code="OMX-RUNTIME-003")
     def expr(self,e,scopes):
         t=e.token; self.tick(t); a=e.args

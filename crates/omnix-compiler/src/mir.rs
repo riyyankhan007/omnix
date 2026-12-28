@@ -2,7 +2,7 @@
 //! IR schema version 1 (debug dump; binary serialization is G3 prep, docs/G3.md).
 use crate::diagnostics::Span;
 use crate::hir::{HirArmExpr, HirExpr, HirExprKind, HirFunction, HirProgram, HirStmt, HirStmtKind};
-use crate::syntax::{EnumDecl, Pattern, StructDecl};
+use crate::syntax::{ContractObligation, EnumDecl, Pattern, StructDecl};
 use crate::syntax::{Ty, Value};
 use std::collections::BTreeSet;
 
@@ -67,6 +67,7 @@ pub struct MirFunction {
     pub locals: Vec<MirLocal>,
     pub blocks: Vec<Block>,
     pub effects: BTreeSet<&'static str>,
+    pub contracts: Vec<ContractObligation>,
 }
 #[derive(Clone, Debug)]
 pub struct MirProgram {
@@ -776,6 +777,17 @@ impl Builder {
                     } else {
                         list
                     };
+                    // QA-D3 specified semantics: for-in iterates a snapshot
+                    // taken at entry; body mutation of the source list does
+                    // not affect iteration (oracle parity).
+                    let snap_name = match list_ty {
+                        Ty::ListInt => "snapshot_int",
+                        Ty::ListString => "snapshot_string",
+                        Ty::ListFloat => "snapshot_float",
+                        _ => "snapshot_bool",
+                    };
+                    let list_local =
+                        self.builtin_call(snap_name, vec![list_local], list_ty, s.span);
                     let len_name = match list_ty {
                         Ty::ListInt => "len_int",
                         Ty::ListString => "len_string",
@@ -934,6 +946,7 @@ fn lower_fn(f: &HirFunction, enums: &[EnumDecl], structs: &[StructDecl]) -> MirF
         locals: b.locals,
         blocks: b.blocks,
         effects: f.effects.clone(),
+        contracts: f.contracts.clone(),
     }
 }
 

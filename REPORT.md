@@ -14,7 +14,7 @@ is not bypassed; G4 branch is based on it.
   UInt overflow, Float NaN/inf, match expression, aliasing.
 - 10 demos in examples/g4/ written in Omnix, deterministic, agree on
   Python oracle, Rust MIR interpreter and native executable.
-- Memory: ADR 0003 arena; hash-indexed insertion-ordered maps in
+- Memory: ADR 0003 hybrid conservative GC; hash-indexed insertion-ordered maps in
   native runtime and MIR interpreter.
 - Quality: OMNIX-QUALITY-STANDARD.md scorecard; no category claimed
   5/5, below-4 categories have owning gates.
@@ -43,6 +43,6 @@ G3 scalar results (loop 1.18x C) are in benchmarks/native/results.json.
   (GitHub integration lacks Workflows permission).
 - User generics, closures, modules/packages, concurrency/async,
   networking, LSP/formatter/debugger: G5.
-- Arena retention until exit; ownership/scoped-arena evolution: G5.
+- Conservative GC retention possible via stale root patterns; ownership refinement future.
 - Mathematical proof: not claimed; assurance artifact states
   unverified assumptions explicitly.

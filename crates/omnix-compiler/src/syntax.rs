@@ -601,6 +601,16 @@ pub struct Program {
     pub structs: Vec<StructDecl>,
     pub enums: Vec<EnumDecl>,
 }
+/// Typed contract obligation preserved AST->HIR->MIR->assurance for G6.
+/// Enforcement is runtime-checked (MONITORED), never labelled proven.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ContractObligation {
+    pub kind: &'static str, // "requires" | "ensures"
+    pub span: Span,
+    pub expr: String,
+    pub ty: Ty,
+    pub enforcement: &'static str,
+}
 #[derive(Clone, Debug)]
 pub struct Function {
     pub name: String,
@@ -608,6 +618,7 @@ pub struct Function {
     pub params: Vec<(String, Ty, Span)>,
     pub result: Ty,
     pub body: Vec<Stmt>,
+    pub contracts: Vec<ContractObligation>,
 }
 #[derive(Clone, Debug)]
 pub enum StmtKind {
@@ -1233,6 +1244,7 @@ impl Parser {
         };
         let mut requires = Vec::new();
         let mut ensures = Vec::new();
+        let mut contracts = Vec::new();
         loop {
             let kw = match &self.peek().tok {
                 Tok::Id(w) if w == "requires" => Some(true),
@@ -1243,6 +1255,13 @@ impl Parser {
             self.take();
             let e = self.expr(0)?;
             contract_check_pure(&e, !is_req)?;
+            contracts.push(ContractObligation {
+                kind: if is_req { "requires" } else { "ensures" },
+                span: e.span,
+                expr: format!("{:?}", e.kind),
+                ty: Ty::Bool,
+                enforcement: "runtime-checked",
+            });
             if is_req {
                 requires.push(e);
             } else {
@@ -1291,6 +1310,7 @@ impl Parser {
             params,
             result,
             body,
+            contracts,
         })
     }
     fn block(&mut self) -> Result<Vec<Stmt>> {
@@ -1379,29 +1399,28 @@ impl Parser {
                 })
             }
             Tok::Id(ref name)
-                if self.toks.get(self.i + 1).map(|x| &x.tok) == Some(&Tok::Op("["))
-                    && {
-                        let mut depth = 0usize;
-                        let mut j = self.i + 1;
-                        let mut is_assign = false;
-                        while j < self.toks.len() {
-                            match &self.toks[j].tok {
-                                Tok::Op("[") => depth += 1,
-                                Tok::Op("]") => {
-                                    depth -= 1;
-                                    if depth == 0 {
-                                        is_assign = self.toks.get(j + 1).map(|x| &x.tok)
-                                            == Some(&Tok::Op("="));
-                                        break;
-                                    }
+                if self.toks.get(self.i + 1).map(|x| &x.tok) == Some(&Tok::Op("[")) && {
+                    let mut depth = 0usize;
+                    let mut j = self.i + 1;
+                    let mut is_assign = false;
+                    while j < self.toks.len() {
+                        match &self.toks[j].tok {
+                            Tok::Op("[") => depth += 1,
+                            Tok::Op("]") => {
+                                depth -= 1;
+                                if depth == 0 {
+                                    is_assign =
+                                        self.toks.get(j + 1).map(|x| &x.tok) == Some(&Tok::Op("="));
+                                    break;
                                 }
-                                Tok::Eof => break,
-                                _ => {}
                             }
-                            j += 1;
+                            Tok::Eof => break,
+                            _ => {}
                         }
-                        is_assign
-                    } =>
+                        j += 1;
+                    }
+                    is_assign
+                } =>
             {
                 let name = name.clone();
                 self.take();

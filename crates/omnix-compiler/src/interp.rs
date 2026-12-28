@@ -24,7 +24,7 @@ pub struct Interpreter<'a> {
     steps: u64,
     depth: usize,
     limits: Limits,
-    pub args: Vec<String>,
+    pub args: Vec<Option<String>>,
 }
 impl<'a> Interpreter<'a> {
     pub fn new(prog: &'a MirProgram, steps: u64, limits: Limits) -> Result<Self> {
@@ -266,6 +266,34 @@ impl<'a> Interpreter<'a> {
                     return Err(err("OMX-LIMIT-003", "range too large", span));
                 }
                 Value::ListInt(Rc::new(RefCell::new((x..y).collect())))
+            }
+            "snapshot_int" => {
+                if let Value::ListInt(l) = &a[0] {
+                    Value::ListInt(Rc::new(RefCell::new(l.borrow().clone())))
+                } else {
+                    Value::Unit
+                }
+            }
+            "snapshot_string" => {
+                if let Value::ListString(l) = &a[0] {
+                    Value::ListString(Rc::new(RefCell::new(l.borrow().clone())))
+                } else {
+                    Value::Unit
+                }
+            }
+            "snapshot_float" => {
+                if let Value::ListFloat(l) = &a[0] {
+                    Value::ListFloat(Rc::new(RefCell::new(l.borrow().clone())))
+                } else {
+                    Value::Unit
+                }
+            }
+            "snapshot_bool" => {
+                if let Value::ListBool(l) = &a[0] {
+                    Value::ListBool(Rc::new(RefCell::new(l.borrow().clone())))
+                } else {
+                    Value::Unit
+                }
             }
             "push_int" => {
                 if let Value::ListInt(l) = &a[0] {
@@ -692,28 +720,36 @@ impl<'a> Interpreter<'a> {
                 let i = as_int(&a[0], span)?;
                 opt(usize::try_from(i)
                     .ok()
-                    .and_then(|i| self.args.get(i).cloned())
+                    .and_then(|i| self.args.get(i).cloned().flatten())
                     .map(Value::String))
             }
             "env" => opt(std::env::var(as_str(&a[0], span)?).ok().map(Value::String)),
             "read_line" => {
-                let mut line = String::new();
-                match std::io::stdin().read_line(&mut line) {
+                use std::io::BufRead;
+                let mut buf = Vec::new();
+                match std::io::stdin().lock().read_until(b'\n', &mut buf) {
                     Ok(0) => opt(None),
-                    Ok(_) => opt(Some(Value::String(
-                        line.trim_end_matches(['\n', '\r']).to_string(),
-                    ))),
+                    Ok(_) => match String::from_utf8(buf) {
+                        Ok(line) => opt(Some(Value::String(
+                            line.trim_end_matches(['\n', '\r']).to_string(),
+                        ))),
+                        Err(_) => opt(None),
+                    },
                     Err(e) => return Err(err("OMX-IO-001", &e.to_string(), span)),
                 }
             }
             "read_file" => {
                 let path = as_str(&a[0], span)?;
-                match std::fs::read(&path) {
-                    Ok(bytes) => match String::from_utf8(bytes) {
-                        Ok(s) => res_ok(Value::String(s)),
-                        Err(_) => res_err(format!("file is not valid UTF-8: {path}")),
-                    },
-                    Err(_) => res_err(format!("cannot read {path}: No such file or directory")),
+                if path.contains('\0') {
+                    res_err("path contains NUL".into())
+                } else {
+                    match std::fs::read(&path) {
+                        Ok(bytes) => match String::from_utf8(bytes) {
+                            Ok(s) => res_ok(Value::String(s)),
+                            Err(_) => res_err(format!("file is not valid UTF-8: {path}")),
+                        },
+                        Err(_) => res_err(format!("cannot read {path}: No such file or directory")),
+                    }
                 }
             }
             "write_file" | "append_file" => {

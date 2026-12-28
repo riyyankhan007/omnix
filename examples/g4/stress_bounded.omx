@@ -1,0 +1,211 @@
+// stress_bounded.omx -- long-running bounded-live-data memory stress.
+//
+// Purpose: churn allocations for over an hour (default iteration count,
+// calibrated on the native build; see scripts/stress_memory.py) while
+// the *live* data stays tiny and constant, so a correct memory model
+// keeps RSS flat and an arena that retains until exit grows without
+// bound. Live state for the whole run:
+//   - one ListInt of 32 elements (aliased, mutated through the alias),
+//   - one MapStringInt of 64 entries (same keys removed/reinserted),
+//   - a few scalars (iteration counter, checksum).
+// Everything else is discarded temporary churn per iteration:
+//   - string building by repeated concatenation, split/join/upper,
+//   - temporary ListString / ListInt built, popped dry and dropped,
+//   - map remove + reinsert of the same 64 keys, read back each time,
+//   - repeated calls to helper functions (mix / string_churn /
+//     collection_churn) with collections passed by reference (aliasing).
+//
+// Usage: stress_bounded [iterations]
+//   No argument runs the calibrated default (> 1 hour native).
+//   One integer argument overrides the iteration count (short tests).
+//   A non-integer or negative argument runs 0 iterations.
+// Output is always exactly six lines, whatever the iteration count:
+//   stress_bounded
+//   iterations=<n>
+//   checksum=<n>
+//   shared_len=32
+//   table_len=64
+//   final_state=<shared sum + table sum>
+// The checksum is a deterministic function of the iteration count only;
+// scripts/stress_memory.py recomputes it independently in Python
+// (expected_checksum / expected_final_state there mirror the formulas
+// below -- keep the two in sync if this file changes).
+
+// Deterministic mixer; seed is reduced first so the product can never
+// overflow Int: (99999 * 1103515245 + 12345) is far below 2^63.
+fn mix(seed: Int) -> Int {
+    return ((seed % 100000) * 1103515245 + 12345) % 1000003;
+}
+
+// String churn: build a ~360-char string by concatenation, split it,
+// rejoin it, uppercase the result, stash copies in a temporary list and
+// pop them back off. All of it is discarded; only a length sum escapes.
+// Lengths: prefix is digits(i % 1000) + 1, then 32 blocks of
+// "abcdefghij" + one digit = 32 * 11 = 352 chars. Splitting on "c"
+// yields 33 parts (one separator per block).
+fn string_churn(i: Int) -> Int {
+    var s = int_to_string(i % 1000) + "-";
+    for j in range(0, 32) {
+        s = s + "abcdefghij" + int_to_string((i + j) % 10);
+    }
+    let parts = string_split(s, "c");
+    let rejoined = string_join(parts, "c");
+    let upper = string_upper(rejoined);
+
+    var tmp: ListString = [];
+    push_string(tmp, s);
+    push_string(tmp, upper);
+    var popped_len = 0;
+    match pop_string(tmp) {
+        Some(v) => {
+            popped_len = string_len(v);
+        }
+        None => {
+            popped_len = -1;
+        }
+    }
+    // tmp still holds one string here and is then discarded whole.
+    return string_len(s) + len(parts) + string_len(upper) + popped_len + len(tmp);
+}
+
+// Collection churn on the two long-lived, aliased collections, plus a
+// discarded temporary list. The map keeps exactly the same 64 keys:
+// each iteration removes key "k<i % 64>" and reinserts it with a new
+// value, then reads it back. The list keeps exactly 32 elements: an
+// element is pushed through the alias and popped through the original
+// name, and one cell is overwritten through the alias.
+fn collection_churn(i: Int, shared: ListInt, table: MapStringInt) -> Int {
+    let slot = i % 64;
+    let key = "k" + int_to_string(slot);
+
+    var removed = 0;
+    match remove(table, key) {
+        Some(v) => {
+            removed = v;
+        }
+        None => {
+            removed = -999999;
+        }
+    }
+    map_put(table, key, i % 1000);
+    var readback = 0;
+    match map_get(table, key) {
+        Some(v) => {
+            readback = v;
+        }
+        None => {
+            readback = -999999;
+        }
+    }
+
+    let alias = shared;
+    push_int(alias, i % 251);
+    var popped = 0;
+    match pop_int(shared) {
+        Some(v) => {
+            popped = v;
+        }
+        None => {
+            popped = -999999;
+        }
+    }
+    alias[i % 32] = i % 97;
+    let cell = shared[i % 32];
+
+    // Discarded temporary: 16 pushes, popped dry, then dropped.
+    var tmp: ListInt = [];
+    for j in range(0, 16) {
+        push_int(tmp, (i + j) % 13);
+    }
+    var tmp_sum = 0;
+    while len(tmp) > 0 {
+        match pop_int(tmp) {
+            Some(v) => {
+                tmp_sum = tmp_sum + v;
+            }
+            None => {
+                break;
+            }
+        }
+    }
+
+    return removed + readback + popped + cell + tmp_sum + len(shared) + len(table);
+}
+
+fn main() {
+    // Calibrated default: 240,000,000 iterations. Measured native
+    // rate on the G4 build VM was ~43,000 iterations/second over a
+    // 50,000-iteration run (with the pre-fix arena retaining ~17 KB
+    // per iteration, peaking at ~865 MB RSS), i.e. ~93 minutes at
+    // that rate. A reclamation fix or a faster machine changes the
+    // rate, so re-measure with a short run and override with one
+    // integer argument (or stress_memory.py --iterations) if the
+    // run must land close to one hour on other hardware.
+    var iterations = 240000000;
+    if arg_count() > 0 {
+        match arg(0) {
+            Some(text) => {
+                match string_to_int(text) {
+                    Ok(v) => {
+                        iterations = v;
+                    }
+                    Err(e) => {
+                        iterations = 0;
+                    }
+                }
+            }
+            None => {
+                iterations = 0;
+            }
+        }
+    }
+    if iterations < 0 {
+        iterations = 0;
+    }
+
+    // Long-lived bounded state: 32-element list, 64-entry map.
+    var shared: ListInt = [];
+    for i in range(0, 32) {
+        push_int(shared, i);
+    }
+    var table = map_string_int();
+    for i in range(0, 64) {
+        map_put(table, "k" + int_to_string(i), i);
+    }
+
+    // Checksum recurrence (mirrored in scripts/stress_memory.py):
+    //   contribution(i) = mix(i) + string_churn(i)
+    //                     + collection_churn(i, shared, table)
+    //   checksum = (checksum * 31 + contribution(i)) % 1000000007
+    // The modulo every iteration keeps checksum < 2^31, so
+    // checksum * 31 can never overflow Int.
+    var checksum = 0;
+    var i = 0;
+    while i < iterations {
+        let contribution = mix(i) + string_churn(i) + collection_churn(i, shared, table);
+        checksum = (checksum * 31 + contribution) % 1000000007;
+        i = i + 1;
+    }
+
+    var final_state = 0;
+    for x in shared {
+        final_state = final_state + x;
+    }
+    for slot in range(0, 64) {
+        match map_get(table, "k" + int_to_string(slot)) {
+            Some(v) => {
+                final_state = final_state + v;
+            }
+            None => {
+                final_state = final_state - 999999;
+            }
+        }
+    }
+
+    print("stress_bounded");
+    print("iterations=" + int_to_string(iterations));
+    print("checksum=" + int_to_string(checksum));
+    print("shared_len=" + int_to_string(len(shared)));
+    print("table_len=" + int_to_string(len(table)));
+    print("final_state=" + int_to_string(final_state));
+}
