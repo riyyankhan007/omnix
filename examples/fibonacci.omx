@@ -1,0 +1,17 @@
+fn fib(n: Int) -> Int {
+    var a = 0;
+    var b = 1;
+    var i = 0;
+    while i < n {
+        let next = a + b;
+        a = b;
+        b = next;
+        i = i + 1;
+    }
+    return a;
+}
+
+fn main() {
+    print("Omnix: one language, every possibility.");
+    print(fib(20));
+}
