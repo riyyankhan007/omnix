@@ -4,6 +4,10 @@
 
 Omnix is an experimental statically typed programming language aiming to combine clear syntax, predictable resource use, safety, and native performance without sacrificing portability. Version 0.1 is a reference interpreter, not a native compiler or production-ready runtime.
 
+## Development requirements
+
+The [master engineering requirements](REQUIREMENTS.md) define the complete language, compiler, runtime, tooling, AI-safe intent verification, benchmark protocol and release gates. The proposed features are not yet implemented unless explicitly listed below.
+
 ## Quick start
 
 Install Python 3.11+. No third-party dependencies are needed.
