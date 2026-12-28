@@ -9,3 +9,10 @@ defaults. Evidence binds SHA-256 of named inputs (AI-04); any input change
 makes evidence stale. UNKNOWN/FAILED/missing/WAIVED never satisfy a
 required obligation (§8.5). Alternatives (JSON/YAML, in-source annotations)
 deferred to G6 review.
+
+Update (independent G1 review, 28 Dec 2026): TOML is conditionally
+recommended only; founder sign-off remains required and this ADR is not
+accepted. Oracle existence/containment/identity checks do not establish
+oracle independence. Evidence schema v2 (canonical typed length-prefixed)
+supersedes v1 delimiter hashing. Per-obligation policy: TESTED never
+satisfies a proof-required obligation.
