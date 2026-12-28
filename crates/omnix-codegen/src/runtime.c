@@ -466,7 +466,9 @@ static char *str_to_c(const omnix_string*s,int64_t line,int64_t col){
 B(string_to_int)(uint64_t sv,int64_t line,int64_t col){
     omnix_string*s=(omnix_string*)(uintptr_t)sv;char*b=str_to_c(s,line,col);
     char*end=NULL;errno=0;long long v=strtoll(b,&end,10);
-    while(end&&(*end==' '||*end=='\t'))end++;
+    { const char*q=b; while(*q==' '||*q=='\t'||*q=='\n'||*q=='\r')q++;
+      if(*q=='+'||*q=='-')q++; if(!(*q>='0'&&*q<='9'))end=NULL; }
+    while(end&&(*end==' '||*end=='\t'||*end=='\n'||*end=='\r'))end++;
     if(errno==ERANGE||!end||*end||end==b){char msg[256];snprintf(msg,sizeof msg,"invalid integer: %s",b);
         return result_err(msg,K_INT,line,col);}
     return result_ok((uint64_t)(int64_t)v,K_INT,line,col);
@@ -474,7 +476,10 @@ B(string_to_int)(uint64_t sv,int64_t line,int64_t col){
 B(string_to_float)(uint64_t sv,int64_t line,int64_t col){
     omnix_string*s=(omnix_string*)(uintptr_t)sv;char*b=str_to_c(s,line,col);
     char*end=NULL;double v=strtod(b,&end);
-    while(end&&(*end==' '||*end=='\t'))end++;
+    { const char*q=b; while(*q==' '||*q=='\t'||*q=='\n'||*q=='\r')q++;
+      if(*q=='+'||*q=='-')q++;
+      if(!((*q>='0'&&*q<='9')||*q=='.')||(q[0]=='0'&&(q[1]=='x'||q[1]=='X')))end=NULL; }
+    while(end&&(*end==' '||*end=='\t'||*end=='\n'||*end=='\r'))end++;
     if(!end||*end||end==b||!isfinite(v)){char msg[256];snprintf(msg,sizeof msg,"invalid float: %s",b);
         return result_err(msg,K_FLOAT,line,col);}
     return result_ok(f64_bits(v),K_FLOAT,line,col);
@@ -496,6 +501,7 @@ B(env)(uint64_t nv,int64_t line,int64_t col){
     char*name=str_to_c((omnix_string*)(uintptr_t)nv,line,col);
     const char*v=getenv(name);
     return v?some_of(str_from_c(v,line,col),K_STRING,line,col):none_of(K_STRING,line,col);}
+static int utf8_valid(const char*b,size_t len);
 B(read_line)(int64_t line,int64_t col){
     size_t cap=256,len=0;char*buf=(char*)omnix_alloc(cap,line,col);int c;
     int any=0;
@@ -504,6 +510,7 @@ B(read_line)(int64_t line,int64_t col){
         buf[len++]=(char)c;}
     if(!any&&len==0)return none_of(K_STRING,line,col);
     if(len&&buf[len-1]=='\r')len--;
+    if(!utf8_valid(buf,len))return none_of(K_STRING,line,col);
     return some_of((uint64_t)(uintptr_t)str_new(buf,len,line,col),K_STRING,line,col);
 }
 static int utf8_valid(const char*b,size_t len){

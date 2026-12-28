@@ -831,13 +831,15 @@ class Runtime:
         if name=="float_to_string": return format_float(a[0])
         if name=="bool_to_string": return str(a[0]).lower()
         if name=="string_to_int":
-            try: return ok(int(a[0].strip()))
-            except ValueError: return err(f"invalid integer: {a[0]}")
+            v=a[0].strip()
+            if not re.fullmatch(r"[+-]?[0-9]+",v): return err(f"invalid integer: {a[0]}")
+            n=int(v)
+            return ok(n) if MIN<=n<=MAX else err(f"invalid integer: {a[0]}")
         if name=="string_to_float":
-            try:
-                v=float(a[0].strip())
-                return ok(v) if math.isfinite(v) else err(f"invalid float: {a[0]}")
-            except ValueError: return err(f"invalid float: {a[0]}")
+            v=a[0].strip()
+            if not re.fullmatch(r"[+-]?([0-9]+(\.[0-9]*)?|\.[0-9]+)([eE][+-]?[0-9]+)?",v): return err(f"invalid float: {a[0]}")
+            n=float(v)
+            return ok(n) if math.isfinite(n) else err(f"invalid float: {a[0]}")
         if name=="to_float": return float(a[0])
         if name=="to_int":
             if not math.isfinite(a[0]) or a[0]>=2**63 or a[0]<-(2**63):

@@ -1379,6 +1379,44 @@ impl Parser {
                 })
             }
             Tok::Id(ref name)
+                if self.toks.get(self.i + 1).map(|x| &x.tok) == Some(&Tok::Op("["))
+                    && {
+                        let mut depth = 0usize;
+                        let mut j = self.i + 1;
+                        let mut is_assign = false;
+                        while j < self.toks.len() {
+                            match &self.toks[j].tok {
+                                Tok::Op("[") => depth += 1,
+                                Tok::Op("]") => {
+                                    depth -= 1;
+                                    if depth == 0 {
+                                        is_assign = self.toks.get(j + 1).map(|x| &x.tok)
+                                            == Some(&Tok::Op("="));
+                                        break;
+                                    }
+                                }
+                                Tok::Eof => break,
+                                _ => {}
+                            }
+                            j += 1;
+                        }
+                        is_assign
+                    } =>
+            {
+                let name = name.clone();
+                self.take();
+                self.need_op("[")?;
+                let index = self.expr(1)?;
+                self.need_op("]")?;
+                self.need_op("=")?;
+                let expr = self.expr(1)?;
+                self.need_op(";")?;
+                Ok(Stmt {
+                    span: t.span,
+                    kind: StmtKind::IndexAssign { name, index, expr },
+                })
+            }
+            Tok::Id(ref name)
                 if self.toks.get(self.i + 1).map(|x| &x.tok) == Some(&Tok::Op("=")) =>
             {
                 let name = name.clone();
