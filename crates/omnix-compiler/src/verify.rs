@@ -322,7 +322,22 @@ fn verify_fn(
                 None => None,
             };
             let instr_ty: Option<Ty> = match &ins.kind {
-                InstrKind::Const(v) => Some(v.ty()),
+                InstrKind::Const(v) => {
+                    // B3: heap constants alias across executions in interp
+                    // and are rejected by codegen; verifier is the barrier.
+                    if !matches!(
+                        v,
+                        crate::syntax::Value::Int(_)
+                            | crate::syntax::Value::UInt(_)
+                            | crate::syntax::Value::Float(_)
+                            | crate::syntax::Value::Bool(_)
+                            | crate::syntax::Value::String(_)
+                            | crate::syntax::Value::Unit
+                    ) {
+                        return Err(err("heap constant in MIR", ins.span));
+                    }
+                    Some(v.ty())
+                }
                 InstrKind::Copy(src) => {
                     check_use(*src, bi, ii, ins.span)?;
                     Some(ty_of(*src, ins.span)?)
@@ -402,6 +417,17 @@ fn verify_fn(
                     }
                     if eff.contains("output") {
                         has_output = true;
+                    }
+                    // B5: effects are transitive through calls.
+                    for e in eff.iter() {
+                        if !f.effects.contains(e) {
+                            return Err(err(
+                                format!(
+                                    "function has {e} effect (via call to {name}) not in summary"
+                                ),
+                                ins.span,
+                            ));
+                        }
                     }
                     Some(*result)
                 }

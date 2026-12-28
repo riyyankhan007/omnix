@@ -246,6 +246,12 @@ impl<'a> Interpreter<'a> {
     fn builtin(&mut self, name: &str, args: Vec<Value>, span: Span) -> Result<Value> {
         let a = &args;
         Ok(match name {
+            "assert" => {
+                if a[0] != Value::Bool(true) {
+                    return Err(err("OMX-CONTRACT-001", "contract assertion failed", span));
+                }
+                Value::Unit
+            }
             "list_int" => Value::ListInt(Rc::new(RefCell::new(vec![]))),
             "list_string" => Value::ListString(Rc::new(RefCell::new(vec![]))),
             "list_float" => Value::ListFloat(Rc::new(RefCell::new(vec![]))),

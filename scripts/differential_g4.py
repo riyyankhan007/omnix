@@ -20,6 +20,11 @@ CASES = [
  ("array", 'fn main(){let xs:Array<Int,3>=[1,2,3];print(xs[2]);for x in xs{print(x);}}'),
  ("alias", 'fn main(){var a=[1];var b=a;push_int(b,2);print(a);}'),
  ("malformed-nonexhaustive", 'fn main(){let x:OptionInt=None;match x{Some(v)=>{print(v);}}}'),
+ ("contract-ok", 'fn abs(x:Int)->Int requires x!=-9223372036854775808 ensures result>=0 { if x>=0 { return x; } return -x; } fn main(){print(abs(-5));assert(1<2);}'),
+ ("contract-requires-fail", 'fn f(x:Int)->Int requires x>0 { return x; } fn main(){print(f(0));}'),
+ ("contract-ensures-old-fail", 'fn f(x:Int)->Int ensures result>old(x) { return x; } fn main(){print(f(1));}'),
+ ("contract-assert-fail", 'fn main(){assert(1>2);}'),
+ ("contract-impure", 'fn g()->Bool{print("x");return true;} fn f(x:Int)->Int requires g() { return x; } fn main(){print(f(1));}'),
  ("malformed-type", 'fn main(){let xs=[1,"a"];print(xs);}'),
 ]
 def run(cmd, cwd):

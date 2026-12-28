@@ -30,10 +30,15 @@ enum { K_INT=0,K_UINT=1,K_FLOAT=2,K_BOOL=3,K_STRING=4,K_LIST_INT=5,K_LIST_STRING
        K_LIST_FLOAT=7,K_LIST_BOOL=8,K_MAP_INT=9,K_MAP_STRING=10,K_OPTION=11,K_RESULT=12,
        K_RECORD=13,K_ENUM=14 };
 
-static void **arena=NULL; static size_t arena_len=0, arena_cap=0;
+/* Bump arena: allocations carve from large chunks (no per-object malloc
+ * or registry entry); oversized requests get a dedicated block. All
+ * chunks/blocks are freed at normal exit. Retention-until-exit is the
+ * documented ADR 0003 limitation; bump allocation cuts allocation
+ * overhead and per-object memory overhead vs malloc-per-object. */
+typedef struct arena_chunk { struct arena_chunk *next; size_t cap, used, pad; char data[]; } arena_chunk; /* 32B header: data 16-aligned */
+static arena_chunk *arena_head=NULL;
 static void arena_free_all(void){
-    for(size_t i=0;i<arena_len;i++) free(arena[i]);
-    free(arena); arena=NULL; arena_len=arena_cap=0;
+    while(arena_head){ arena_chunk *n=arena_head->next; free(arena_head); arena_head=n; }
 }
 void omnix_trap(int64_t code,int64_t line,int64_t column){
     const char *name="OMX-RUNTIME-003",*msg="runtime error";
@@ -43,23 +48,28 @@ void omnix_trap(int64_t code,int64_t line,int64_t column){
     if(code==4){name="OMX-RUNTIME-004";msg="index out of bounds";}
     if(code==5){name="OMX-RUNTIME-005";msg="allocation failure";}
     if(code==7){name="OMX-LIMIT-007";msg="call depth limit exceeded";}
+    if(code==8){name="OMX-CONTRACT-001";msg="contract assertion failed";}
     fflush(stdout);
     fprintf(stderr,"%lld:%lld: %s: %s\n",(long long)line,(long long)column,name,msg);
     fflush(stderr); exit(101);
 }
+static uint64_t arena_total=0;
+#define OMNIX_ARENA_BUDGET (1ULL<<30) /* 1 GiB total; trap, never OOM-kill silently */
 static void *omnix_alloc(size_t n,int64_t line,int64_t col){
     if(n==0)n=8;
-    void *p=malloc(n);
-    if(!p) omnix_trap(5,line,col);
-    if(arena_len==arena_cap){
-        size_t nc=arena_cap?arena_cap*2:1024;
-        void **na=(void**)realloc(arena,nc*sizeof(void*));
-        if(!na) omnix_trap(5,line,col);
-        arena=na; arena_cap=nc;
+    if(n>SIZE_MAX-15) omnix_trap(5,line,col);
+    n=(n+15)&~(size_t)15;
+    arena_total+=n;
+    if(arena_total>OMNIX_ARENA_BUDGET) omnix_trap(5,line,col); /* 16-byte alignment for all heap values */
+    if(!arena_head) atexit(arena_free_all);
+    arena_chunk *c=arena_head;
+    if(!c||c->used+n>c->cap){
+        size_t cap=n>65536?n:65536;
+        c=(arena_chunk*)malloc(sizeof(arena_chunk)+cap);
+        if(!c) omnix_trap(5,line,col);
+        c->next=arena_head;c->cap=cap;c->used=0;arena_head=c;
     }
-    if(arena_len==0) atexit(arena_free_all);
-    arena[arena_len++]=p;
-    return p;
+    void *p=c->data+c->used; c->used+=n; return p;
 }
 static omnix_string *str_new(const char *bytes,uint64_t len,int64_t line,int64_t col){
     omnix_string *s=(omnix_string*)omnix_alloc(sizeof(uint64_t)+(size_t)len,line,col);
@@ -129,6 +139,11 @@ void omnix_print_i64(int64_t v){printf("%lld\n",(long long)v);}
 void omnix_print_bool(int8_t v){printf("%s\n",v?"true":"false");}
 void omnix_print_string(const omnix_string *s){print_string_raw(s);putchar('\n');}
 omnix_string *omnix_string_concat(const omnix_string *a,const omnix_string *b,int64_t limit,int64_t line,int64_t col){
+    /* Strings are immutable: empty-operand identity is safe and avoids
+     * allocation (small-string fast path; full SSO would change the
+     * pointer ABI and is deferred - see G4 perf report). */
+    if(a->len==0)return (omnix_string*)b;
+    if(b->len==0)return (omnix_string*)a;
     uint64_t total=a->len+b->len;
     if(limit>=0&&total>(uint64_t)limit)omnix_trap(3,line,col);
     omnix_string *out=(omnix_string*)omnix_alloc(sizeof(uint64_t)+(size_t)total,line,col);
@@ -138,6 +153,7 @@ omnix_string *omnix_string_concat(const omnix_string *a,const omnix_string *b,in
     return out;
 }
 int8_t omnix_string_eq(const omnix_string *a,const omnix_string *b){
+    if(a==b)return 1;
     if(a->len!=b->len)return 0;
     if(a->len==0)return 1;
     return memcmp(a->bytes,b->bytes,(size_t)a->len)==0?1:0;
@@ -161,6 +177,7 @@ static void list_grow(uint64_t lv,int64_t line,int64_t col){
     n->len=l->len; memcpy(n->elems,l->elems,l->len*sizeof(uint64_t));
     c->impl=n; /* old block stays in arena until exit; aliases see new impl */
 }
+B(assert)(uint64_t v,int64_t line,int64_t col){if(!v)omnix_trap(8,line,col);return 0;}
 B(list_int)(int64_t line,int64_t col){return (uint64_t)(uintptr_t)list_new(8,line,col);}
 B(list_string)(int64_t line,int64_t col){return omnix_b_list_int(line,col);}
 B(list_float)(int64_t line,int64_t col){return omnix_b_list_int(line,col);}
@@ -246,9 +263,13 @@ B(range)(uint64_t a,uint64_t b,int64_t line,int64_t col){
     return lv;
 }
 static uint64_t map_hash(const omnix_string*k){
-    uint64_t h=1469598103934665603ULL;
-    for(uint64_t i=0;i<k->len;i++){h^=(unsigned char)k->bytes[i];h*=1099511628211ULL;}
-    return h;
+    /* FNV-1a over 8-byte chunks + tail, length mixed in. Deterministic
+     * (iteration order is insertion order regardless of hash). */
+    uint64_t h=1469598103934665603ULL^(k->len*1099511628211ULL);
+    uint64_t i=0;
+    for(;i+8<=k->len;i+=8){uint64_t w;memcpy(&w,k->bytes+i,8);h^=w;h*=1099511628211ULL;h^=h>>29;}
+    for(;i<k->len;i++){h^=(unsigned char)k->bytes[i];h*=1099511628211ULL;}
+    h^=h>>32; return h;
 }
 static void map_reindex(omnix_map*m,uint64_t slot_cap,int64_t line,int64_t col){
     uint64_t*slots=(uint64_t*)omnix_alloc(slot_cap*sizeof(uint64_t),line,col);
@@ -313,7 +334,13 @@ static uint64_t map_remove(uint64_t mv,uint64_t kv,uint64_t kind,int64_t line,in
     if(i<0)return none_of(kind,line,col);
     uint64_t v=m->entries[i].val;
     memmove(&m->entries[i],&m->entries[i+1],(m->len-(uint64_t)i-1)*sizeof(omnix_entry));
-    m->len--;map_reindex(m,m->slot_cap,line,col);return some_of(v,kind,line,col);
+    m->len--;
+    /* Reindex in place reusing the slot array: allocating a fresh index
+     * per remove retained slot_cap*8 bytes per call in the arena. */
+    memset(m->slots,0,m->slot_cap*sizeof(uint64_t));
+    for(uint64_t j=0;j<m->len;j++){uint64_t pos=map_hash(m->entries[j].key)&(m->slot_cap-1);
+        while(m->slots[pos])pos=(pos+1)&(m->slot_cap-1);m->slots[pos]=j+1;}
+    return some_of(v,kind,line,col);
 }
 B(map_remove_int)(uint64_t m,uint64_t k,int64_t line,int64_t col){return map_remove(m,k,K_INT,line,col);}
 B(map_remove_string)(uint64_t m,uint64_t k,int64_t line,int64_t col){return map_remove(m,k,K_STRING,line,col);}
@@ -479,6 +506,21 @@ B(read_line)(int64_t line,int64_t col){
     if(len&&buf[len-1]=='\r')len--;
     return some_of((uint64_t)(uintptr_t)str_new(buf,len,line,col),K_STRING,line,col);
 }
+static int utf8_valid(const char*b,size_t len){
+    for(size_t i=0;i<len;){unsigned char c=(unsigned char)b[i];uint32_t cp;size_t n;
+        if(c<0x80){i++;continue;}
+        else if(c>=0xC2&&c<=0xDF){n=2;cp=c&0x1F;}
+        else if(c>=0xE0&&c<=0xEF){n=3;cp=c&0x0F;}
+        else if(c>=0xF0&&c<=0xF4){n=4;cp=c&0x07;}
+        else return 0;
+        if(i+n>len)return 0;
+        for(size_t j=1;j<n;j++){unsigned char d=(unsigned char)b[i+j];
+            if((d&0xC0)!=0x80)return 0;cp=(cp<<6)|(d&0x3F);}
+        if(n==3&&cp<0x800)return 0; if(n==4&&cp<0x10000)return 0;
+        if(cp>0x10FFFF||(cp>=0xD800&&cp<=0xDFFF))return 0;
+        i+=n;}
+    return 1;
+}
 B(read_file)(uint64_t pv,int64_t line,int64_t col){
     char*path=str_to_c((omnix_string*)(uintptr_t)pv,line,col);
     FILE*f=fopen(path,"rb");
@@ -491,15 +533,8 @@ B(read_file)(uint64_t pv,int64_t line,int64_t col){
     fclose(f);
     if(read_bad){char msg[512];snprintf(msg,sizeof msg,"cannot read %s: No such file or directory",path);
         return result_err(msg,K_STRING,line,col);}
-    /* UTF-8 validation */
-    for(size_t i=0;i<len;){unsigned char c=(unsigned char)buf[i];size_t n=
-        c<0x80?1:(c&0xE0)==0xC0?2:(c&0xF0)==0xE0?3:(c&0xF8)==0xF0?4:0;
-        if(!n||i+n>len){char msg[512];snprintf(msg,sizeof msg,"file is not valid UTF-8: %s",path);
-            return result_err(msg,K_STRING,line,col);}
-        for(size_t j=1;j<n;j++)if(((unsigned char)buf[i+j]&0xC0)!=0x80){
-            char msg[512];snprintf(msg,sizeof msg,"file is not valid UTF-8: %s",path);
-            return result_err(msg,K_STRING,line,col);}
-        i+=n;}
+    if(!utf8_valid(buf,len)){char msg[512];snprintf(msg,sizeof msg,"file is not valid UTF-8: %s",path);
+        return result_err(msg,K_STRING,line,col);}
     return result_ok((uint64_t)(uintptr_t)str_new(buf,len,line,col),K_STRING,line,col);
 }
 static uint64_t write_impl(uint64_t pv,uint64_t cv,const char*mode,int64_t line,int64_t col){

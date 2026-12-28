@@ -288,8 +288,14 @@ impl<'a> R<'a> {
     fn ty(&mut self) -> Result<Ty> {
         let tag = self.u8()?;
         let param = self.u32()?;
-        if param > 100_000 {
+        // B1: reject truncation aliasing (Record(65537) -> Record(1)) and
+        // non-zero params on scalar tags.
+        let param_tag = matches!(tag, 10 | 11 | 21 | 22);
+        if param_tag && param > u16::MAX as u32 {
             return Err(err("type parameter out of range in IR"));
+        }
+        if !param_tag && param != 0 {
+            return Err(err("non-zero type parameter on scalar type in IR"));
         }
         Ok(match tag {
             0 => Ty::Int,

@@ -730,6 +730,147 @@ pub struct Expr {
     pub kind: ExprKind,
 }
 
+// ---- Contracts (VER): requires/ensures/assert, runtime-checked ----
+// Desugared in the parser to `assert` builtin calls so HIR/MIR/verifier/
+// codegen/oracle share one semantics. Contract expressions must be
+// side-effect free: calls are rejected except old(param) in ensures.
+// Status is runtime-checked, never claimed proven (G6 owns proof).
+fn contract_check_pure(e: &Expr, allow_old: bool) -> Result<()> {
+    match &e.kind {
+        ExprKind::Call { name, args } => {
+            if allow_old && name == "old" && args.len() == 1 {
+                if matches!(args[0].kind, ExprKind::Name(_)) {
+                    return Ok(());
+                }
+            }
+            Err(err(
+                "OMX-COMP-001",
+                "contract expression must be side-effect free (no calls except old(param))",
+                e.span,
+            ))
+        }
+        ExprKind::Unary { expr, .. } => contract_check_pure(expr, allow_old),
+        ExprKind::Binary { left, right, .. } => {
+            contract_check_pure(left, allow_old)?;
+            contract_check_pure(right, allow_old)
+        }
+        ExprKind::Index { base, index } => {
+            contract_check_pure(base, allow_old)?;
+            contract_check_pure(index, allow_old)
+        }
+        ExprKind::Field { base, .. } => contract_check_pure(base, allow_old),
+        ExprKind::List(items) => {
+            for i in items {
+                contract_check_pure(i, allow_old)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+fn contract_rewrite_old(e: &mut Expr, olds: &mut Vec<String>) {
+    match &mut e.kind {
+        ExprKind::Call { name, args } if name == "old" && args.len() == 1 => {
+            if let ExprKind::Name(n) = &args[0].kind {
+                if !olds.contains(n) {
+                    olds.push(n.clone());
+                }
+                e.kind = ExprKind::Name(format!("__old_{n}"));
+            }
+        }
+        ExprKind::Unary { expr, .. } => contract_rewrite_old(expr, olds),
+        ExprKind::Binary { left, right, .. } => {
+            contract_rewrite_old(left, olds);
+            contract_rewrite_old(right, olds);
+        }
+        ExprKind::Index { base, index } => {
+            contract_rewrite_old(base, olds);
+            contract_rewrite_old(index, olds);
+        }
+        ExprKind::Field { base, .. } => contract_rewrite_old(base, olds),
+        ExprKind::List(items) => {
+            for i in items {
+                contract_rewrite_old(i, olds);
+            }
+        }
+        _ => {}
+    }
+}
+fn assert_stmt(e: Expr) -> Stmt {
+    let span = e.span;
+    Stmt {
+        span,
+        kind: StmtKind::Expr(Expr {
+            span,
+            kind: ExprKind::Call {
+                name: "assert".into(),
+                args: vec![e],
+            },
+        }),
+    }
+}
+fn contract_rewrite_returns(stmts: &mut Vec<Stmt>, ensures: &[Expr], result_ty: Ty) {
+    let mut out = Vec::new();
+    for mut st in stmts.drain(..) {
+        match &mut st.kind {
+            StmtKind::Return(expr) => {
+                if ensures.is_empty() {
+                    out.push(st);
+                    continue;
+                }
+                let span = st.span;
+                if result_ty != Ty::Unit {
+                    let e = expr.take().unwrap_or(Expr {
+                        span,
+                        kind: ExprKind::Literal(Value::Unit),
+                    });
+                    out.push(Stmt {
+                        span,
+                        kind: StmtKind::Bind {
+                            name: "result".into(),
+                            declared: None,
+                            expr: e,
+                            mutable: false,
+                        },
+                    });
+                    for en in ensures {
+                        out.push(assert_stmt(en.clone()));
+                    }
+                    out.push(Stmt {
+                        span,
+                        kind: StmtKind::Return(Some(Expr {
+                            span,
+                            kind: ExprKind::Name("result".into()),
+                        })),
+                    });
+                } else {
+                    for en in ensures {
+                        out.push(assert_stmt(en.clone()));
+                    }
+                    out.push(st);
+                }
+            }
+            StmtKind::If { yes, no, .. } => {
+                contract_rewrite_returns(yes, ensures, result_ty);
+                contract_rewrite_returns(no, ensures, result_ty);
+                out.push(st);
+            }
+            StmtKind::While { body, .. } | StmtKind::For { body, .. } => {
+                contract_rewrite_returns(body, ensures, result_ty);
+                out.push(st);
+            }
+            StmtKind::Match { arms, .. } => {
+                for a in arms {
+                    contract_rewrite_returns(&mut a.body, ensures, result_ty);
+                }
+                out.push(st);
+            }
+            _ => out.push(st),
+        }
+    }
+    *stmts = out;
+}
+
 struct Parser {
     type_names: std::collections::HashMap<String, Ty>,
     toks: Vec<Token>,
@@ -1088,7 +1229,60 @@ impl Parser {
         } else {
             Ty::Unit
         };
-        let body = self.block()?;
+        let mut requires = Vec::new();
+        let mut ensures = Vec::new();
+        loop {
+            let kw = match &self.peek().tok {
+                Tok::Id(w) if w == "requires" => Some(true),
+                Tok::Id(w) if w == "ensures" => Some(false),
+                _ => None,
+            };
+            let Some(is_req) = kw else { break };
+            self.take();
+            let e = self.expr(0)?;
+            contract_check_pure(&e, !is_req)?;
+            if is_req {
+                requires.push(e);
+            } else {
+                ensures.push(e);
+            }
+        }
+        let mut body = self.block()?;
+        if !requires.is_empty() || !ensures.is_empty() {
+            let mut olds = Vec::new();
+            for e in ensures.iter_mut() {
+                contract_rewrite_old(e, &mut olds);
+            }
+            let mut prefix = Vec::new();
+            for n in &olds {
+                prefix.push(Stmt {
+                    span,
+                    kind: StmtKind::Bind {
+                        name: format!("__old_{n}"),
+                        declared: None,
+                        expr: Expr {
+                            span,
+                            kind: ExprKind::Name(n.clone()),
+                        },
+                        mutable: false,
+                    },
+                });
+            }
+            for e in requires {
+                prefix.push(assert_stmt(e));
+            }
+            contract_rewrite_returns(&mut body, &ensures, result);
+            // Implicit fallthrough return: check ensures with result
+            // bound only when Unit (non-Unit fallthrough is a type error
+            // downstream if reachable without return).
+            if result == Ty::Unit {
+                for e in &ensures {
+                    body.push(assert_stmt(e.clone()));
+                }
+            }
+            prefix.extend(body);
+            body = prefix;
+        }
         Ok(Function {
             name,
             span,

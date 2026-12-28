@@ -37,3 +37,16 @@ Unreachable objects are retained until exit: long-running programs that
 allocate unboundedly will grow. This is disqualifying for long-running
 services and is the primary G5 memory work (ownership or scoped arenas).
 No finalizers, no weak references, no cycle collection needed (no free).
+
+## Addendum 28 Dec 2026 (G4 perf/security pass)
+
+Revisited ownership/regional/RC/escape/hybrid: decision unchanged for
+G4 (hybrid arena+ownership remains G5 target; RC cycles+overhead, GC
+footprint, ownership checker scope). Improvements within arena model:
+bump allocation from 64 KiB chunks (no per-object malloc/registry),
+1 GiB total allocation budget trapping OMX-RUNTIME-005 instead of
+unbounded growth/OOM, checked allocation sizes, map_remove reindexes
+in place (no retained slot array per remove), empty-string concat
+identity. Retention-until-exit remains: bounded-live-data programs
+still grow O(total allocated) until budget trap. Compile-fail/memory
+tests: differential_g4 contract/bounds cases + deep-nesting regression.

@@ -23,6 +23,7 @@ const fn b(
     }
 }
 pub const BUILTINS: &[Builtin] = &[
+    b("assert", &[Bool], Unit, None),
     b("list_int", &[], ListInt, Some("allocation")),
     b("list_string", &[], ListString, Some("allocation")),
     b("list_float", &[], ListFloat, Some("allocation")),

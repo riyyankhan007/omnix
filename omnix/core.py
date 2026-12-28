@@ -62,7 +62,7 @@ def display(v):
 BUILTINS = {}
 def _b(name,params,result): BUILTINS[name]=(params,result)
 for _n,_p,_r in [
- ("list_int",[],"ListInt"),("list_string",[],"ListString"),("list_float",[],"ListFloat"),("list_bool",[],"ListBool"),
+ ("assert",["Bool"],"Unit"),("list_int",[],"ListInt"),("list_string",[],"ListString"),("list_float",[],"ListFloat"),("list_bool",[],"ListBool"),
  ("map_string_int",[],"MapStringInt"),("map_string_string",[],"MapStringString"),("range",["Int","Int"],"ListInt"),
  ("push_int",["ListInt","Int"],"Unit"),("push_string",["ListString","String"],"Unit"),
  ("push_float",["ListFloat","Float"],"Unit"),("push_bool",["ListBool","Bool"],"Unit"),
@@ -219,7 +219,59 @@ class Parser:
                     if not self.accept(","): break
             self.need(")")
             result = self.typ() if self.accept("->") else "Unit"
-            funcs.append(node(t, "fn", name, tuple(params), result, self.block()))
+            requires=[]; ensures=[]
+            while self.peek().kind=="id" and self.peek().value in ("requires","ensures"):
+                kw=self.take(); e=self.expr()
+                # side-effect free: reject calls except old(param) in ensures
+                def _pure(n,allow_old):
+                    if n.kind=="call":
+                        if allow_old and n.args[0]=="old" and len(n.args[1])==1 and n.args[1][0].kind=="name": return
+                        n.token.fail("contract expression must be side-effect free (no calls except old(param))")
+                    for a in n.args:
+                        if isinstance(a,Node): _pure(a,allow_old)
+                        elif isinstance(a,tuple):
+                            for x in a:
+                                if isinstance(x,Node): _pure(x,allow_old)
+                _pure(e,kw.value=="ensures")
+                (requires if kw.value=="requires" else ensures).append(e)
+            body=list(self.block())
+            if requires or ensures:
+                olds=[]
+                def _old(n):
+                    if n.kind=="call" and n.args[0]=="old":
+                        nm=n.args[1][0].args[0]
+                        if nm not in olds: olds.append(nm)
+                        return node(n.token,"name",f"__old_{nm}")
+                    return Node(n.token,n.kind,tuple(
+                        _old(a) if isinstance(a,Node) else
+                        tuple(_old(x) if isinstance(x,Node) else x for x in a) if isinstance(a,tuple) else a
+                        for a in n.args))
+                ensures=[_old(e) for e in ensures]
+                def _assert(e): return node(e.token,"expr",node(e.token,"call","assert",(e,)))
+                def _ret(stmts):
+                    out=[]
+                    for st in stmts:
+                        if st.kind=="return" and ensures:
+                            if result!="Unit":
+                                out.append(node(st.token,"bind",Token("id","result",st.token.line,st.token.col),None,st.args[0],False))
+                                out += [_assert(e) for e in ensures]
+                                out.append(node(st.token,"return",node(st.token,"name","result")))
+                            else:
+                                out += [_assert(e) for e in ensures]; out.append(st)
+                        elif st.kind=="if":
+                            out.append(Node(st.token,"if",(st.args[0],tuple(_ret(st.args[1])),tuple(_ret(st.args[2])))))
+                        elif st.kind in ("while","for"):
+                            a=list(st.args); a[-1]=tuple(_ret(a[-1])); out.append(Node(st.token,st.kind,tuple(a)))
+                        elif st.kind=="match":
+                            out.append(Node(st.token,"match",(st.args[0],tuple((pat,tuple(_ret(b))) for pat,b in st.args[1]))))
+                        else: out.append(st)
+                    return out
+                body=_ret(body)
+                if result=="Unit": body += [_assert(e) for e in ensures]
+                prefix=[node(t,"bind",Token("id",f"__old_{n}",t.line,t.col),None,node(t,"name",n),False) for n in olds]
+                prefix += [_assert(e) for e in requires]
+                body=prefix+body
+            funcs.append(node(t, "fn", name, tuple(params), result, tuple(body)))
         return funcs, structs, enums
     def pattern(self):
         t=self.take()
@@ -729,6 +781,9 @@ class Runtime:
             return None
         return None
     def builtin(self,name,args,t):
+        if name=="assert":
+            if args[0] is not True: t.fail("contract assertion failed",code="OMX-CONTRACT-001")
+            return None
         a=args
         def some(v): return ("Some",v)
         def ok(v): return ("Ok",v)

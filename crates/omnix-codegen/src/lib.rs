@@ -935,42 +935,113 @@ pub fn build_executable(mir: &MirProgram, out: &Path, opts: &BuildOptions) -> Re
         .ok_or_else(|| err("no C compiler driver found (set CC); needed to link runtime"))?;
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("omnix-build-{}-{n}", std::process::id()));
-    std::fs::create_dir_all(&dir).map_err(|e| err(e.to_string()))?;
+    // B7: unpredictable build dir, create (not create_all) so a
+    // pre-planted symlink/dir in shared /tmp is never followed.
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir =
+        std::env::temp_dir().join(format!("omnix-build-{}-{n}-{nonce:x}", std::process::id()));
+    std::fs::create_dir(&dir).map_err(|e| err(e.to_string()))?;
     let obj_path = dir.join(if cfg!(windows) {
         "program.obj"
     } else {
         "program.o"
     });
-    let rt_path = dir.join("runtime.c");
     std::fs::write(&obj_path, &object).map_err(|e| err(e.to_string()))?;
-    std::fs::write(&rt_path, RUNTIME_C).map_err(|e| err(e.to_string()))?;
     if let Some(parent) = out.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent).map_err(|e| err(e.to_string()))?;
         }
     }
+    // Runtime object cache: recompiling embedded runtime.c at -O2 was
+    // ~95% of build time (G4 compile regression 8x vs G3). Cache keyed by
+    // runtime source + cc + flags; gc-sections drops unused builtins.
     let is_cl = Path::new(&cc)
         .file_stem()
         .map(|s| s == "cl")
         .unwrap_or(false);
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in RUNTIME_C
+        .bytes()
+        .chain(cc.bytes())
+        .chain(b"v2-gc".iter().copied())
+    {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    let cache_dir = std::env::var_os("OMNIX_CACHE_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            std::env::var_os("HOME")
+                .map(|h| PathBuf::from(h).join(".cache/omnix-runtime-v1"))
+                .unwrap_or_else(|| std::env::temp_dir().join("omnix-runtime-cache-v1"))
+        });
+    let _ = std::fs::create_dir_all(&cache_dir);
+    let rt_obj = cache_dir.join(format!(
+        "runtime-{h:016x}.{}",
+        if is_cl { "obj" } else { "o" }
+    ));
+    if !rt_obj.exists() {
+        let rt_src = dir.join("runtime.c");
+        std::fs::write(&rt_src, RUNTIME_C).map_err(|e| err(e.to_string()))?;
+        let tmp_obj = dir.join(if is_cl { "runtime.obj" } else { "runtime.o" });
+        let mut cc_cmd = std::process::Command::new(&cc);
+        if is_cl {
+            cc_cmd
+                .arg("/nologo")
+                .arg("/O2")
+                .arg("/Gy")
+                .arg("/c")
+                .arg(&rt_src)
+                .arg(format!("/Fo:{}", tmp_obj.display()));
+        } else {
+            cc_cmd
+                .arg("-O2")
+                .arg("-ffunction-sections")
+                .arg("-fdata-sections")
+                .arg("-c")
+                .arg(&rt_src)
+                .arg("-o")
+                .arg(&tmp_obj);
+        }
+        let o = cc_cmd
+            .output()
+            .map_err(|e| err(format!("runtime compile {cc}: {e}")))?;
+        if !o.status.success() {
+            return Err(err(format!(
+                "runtime compile failed: {}",
+                String::from_utf8_lossy(&o.stderr)
+            )));
+        }
+        // Publish atomically-ish; a racing build may win, either is valid
+        // (same cache key = same source/cc/flags).
+        if std::fs::rename(&tmp_obj, &rt_obj).is_err() && !rt_obj.exists() {
+            std::fs::copy(&tmp_obj, &rt_obj).map_err(|e| err(e.to_string()))?;
+        }
+    }
     let mut cmd = std::process::Command::new(&cc);
     if is_cl {
-        // /Fo keeps the runtime object in the unique temp dir; without it
-        // cl writes runtime.obj into the cwd and parallel builds race.
         cmd.arg("/nologo")
             .arg("/O2")
             .arg(&obj_path)
-            .arg(&rt_path)
-            .arg(format!("/Fo:{}\\", dir.display()))
-            .arg(format!("/Fe:{}", out.display()));
+            .arg(&rt_obj)
+            .arg("/link")
+            .arg("/OPT:REF")
+            .arg(format!("/OUT:{}", out.display()));
     } else {
         cmd.arg("-O2")
             .arg(&obj_path)
-            .arg(&rt_path)
+            .arg(&rt_obj)
             .arg("-o")
-            .arg(out)
-            .arg("-lm");
+            .arg(out);
+        if cfg!(target_os = "macos") {
+            cmd.arg("-Wl,-dead_strip");
+        } else if cfg!(target_os = "linux") {
+            cmd.arg("-Wl,--gc-sections");
+        }
+        cmd.arg("-lm");
     }
     let output = cmd.output().map_err(|e| err(format!("linker {cc}: {e}")))?;
     let _ = std::fs::remove_dir_all(&dir);
