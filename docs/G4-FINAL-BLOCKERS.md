@@ -1,6 +1,6 @@
 # G4 final blocker resolution (28 Dec 2026)
 
-Candidate: pending push (base 3094f45, CI 52298181911 5 pass/2 fail fmt/2 cancelled).
+Candidate: 5869be52fa81abc63100a24746fa3f94f8985134 (base 3094f45, CI 52298181911 5 pass/2 fail fmt/2 cancelled). Follow-up push adds _GNU_SOURCE + stress evidence.
 PR #4 draft, branch muse/g4-language-memory. No merge/G5/release.
 
 ## Fixes
@@ -8,7 +8,7 @@ PR #4 draft, branch muse/g4-language-memory. No merge/G5/release.
 - Memory P0: hybrid conservative tracing GC (ADR 0003 addendum 2),
   bounded live-data heap, cycles reclaimed, live-byte budget.
   String churn 2M: ~5.4 MiB RSS (arena ~158 MiB). Stress RSS flat
-  ~56.8 MiB at 500k iterations; 1h stress: see benchmarks/g4/stress-results.json.
+  ~56.8 MiB at 500k iterations; 1h stress: 3900s, 778 samples, RSS median/max 57.5 MiB, quartile ratio 1.002, slope ~199 B/s (benchmarks/g4/stress-results.json + stress-rss.svg); terminated at duration, checksum verified on completing shorter runs.
 - Contracts: typed obligations (kind/expr/Bool/span/runtime-checked)
   preserved AST->HIR->MIR, verifier-validated, assurance emit MONITORED.
 - Hash: per-process seeded map hash (A8).

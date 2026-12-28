@@ -195,7 +195,7 @@ def write_svg(path, samples, title, subtitle):
             f"no RSS samples collected</text>"
         )
         parts.append("</svg>")
-        path.write_text("\n".join(parts, encoding="utf-8") + "\n", encoding="utf-8")
+        path.write_text("\n".join(parts) + "\n", encoding="utf-8")
         return
     t_max = max(s["t_s"] for s in samples) or 1.0
     rss_max = max(s["rss_bytes"] for s in samples)
@@ -265,7 +265,7 @@ def write_svg(path, samples, title, subtitle):
         f"last={samples[-1]['rss_bytes'] / 1048576:.2f} MiB</text>"
     )
     parts.append("</svg>")
-    path.write_text("\n".join(parts, encoding="utf-8") + "\n", encoding="utf-8")
+    path.write_text("\n".join(parts) + "\n", encoding="utf-8")
 
 
 def find_compiler(explicit):
@@ -343,9 +343,7 @@ def main(argv=None):
         )
         for out_path in (args.json_out, args.svg_out):
             out_path.parent.mkdir(parents=True, exist_ok=True)
-        args.json_out.write_text(
-            json.dumps(result, indent=2) + "\n", encoding="utf-8"
-        )
+        args.json_out.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
         write_svg(args.svg_out, samples,
                   "Omnix stress_bounded RSS (bounded live data)", subtitle)
         print(f"status={result['status']} elapsed="

@@ -1,3 +1,4 @@
+#define _GNU_SOURCE 1
 /* Omnix native runtime ABI v2 (G4). Embedded, linked into executables.
  * Memory model (ADR 0003 addendum): hybrid scoped values over a
  * conservative tracing collector. Safe code has no manual free/null;
