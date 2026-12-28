@@ -10,6 +10,24 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#endif
+
+/* Observable output must be byte-identical on every platform (oracle/MIR
+ * semantics): Windows CRT text mode would translate \n to \r\n, so put
+ * stdout/stderr in binary mode before first output. */
+static void omnix_ensure_binary_io(void) {
+#ifdef _WIN32
+    static int done = 0;
+    if (!done) {
+        done = 1;
+        _setmode(_fileno(stdout), _O_BINARY);
+        _setmode(_fileno(stderr), _O_BINARY);
+    }
+#endif
+}
 
 typedef struct {
     uint64_t len;
@@ -23,6 +41,7 @@ void omnix_trap(int64_t code, int64_t line, int64_t column) {
     if (code == 2) { name = "OMX-RUNTIME-002"; msg = "division by zero"; }
     if (code == 3) { name = "OMX-LIMIT-003"; msg = "string size limit exceeded"; }
     if (code == 7) { name = "OMX-LIMIT-007"; msg = "call depth limit exceeded"; }
+    omnix_ensure_binary_io();
     fflush(stdout);
     fprintf(stderr, "%lld:%lld: %s: %s\n", (long long)line,
             (long long)column, name, msg);
@@ -30,9 +49,10 @@ void omnix_trap(int64_t code, int64_t line, int64_t column) {
     exit(101);
 }
 
-void omnix_print_i64(int64_t v) { printf("%lld\n", (long long)v); }
-void omnix_print_bool(int8_t v) { printf("%s\n", v ? "true" : "false"); }
+void omnix_print_i64(int64_t v) { omnix_ensure_binary_io(); printf("%lld\n", (long long)v); }
+void omnix_print_bool(int8_t v) { omnix_ensure_binary_io(); printf("%s\n", v ? "true" : "false"); }
 void omnix_print_string(const omnix_string *s) {
+    omnix_ensure_binary_io();
     if (s->len > 0) fwrite(s->bytes, 1, (size_t)s->len, stdout);
     putchar('\n');
 }

@@ -7,7 +7,9 @@ license.workspace = true
 [dependencies]
 omnix-compiler = { path = "../omnix-compiler" }
 # ADR 0002: exact pin, API churn contained in this crate (COMP-13).
-cranelift-codegen = "=0.139.1"
+# x86+arm64 explicitly: default is host-arch only, which made cross-target
+# object emission (x86_64 on arm64 macOS CI) fail "target disabled".
+cranelift-codegen = { version = "=0.139.1", features = ["x86", "arm64"] }
 cranelift-frontend = "=0.139.1"
 cranelift-module = "=0.139.1"
 cranelift-object = "=0.139.1"
