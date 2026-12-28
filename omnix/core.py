@@ -35,6 +35,8 @@ def lex(source):
     while pos < len(source):
         m = PATTERN.match(source, pos)
         if not m:
+            if source[pos] == '"':
+                raise OmnixError(f"{line}:{col}: unterminated string literal", code="OMX-LEX-002", line=line, column=col)
             raise OmnixError(f"{line}:{col}: unexpected character {source[pos]!r}", code="OMX-LEX-001", line=line, column=col)
         kind, value = m.lastgroup, m.group()
         if kind not in ("space", "comment"):

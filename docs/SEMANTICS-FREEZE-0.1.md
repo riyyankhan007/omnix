@@ -1,7 +1,6 @@
 # Omnix 0.1 semantics freeze
 
-Status: FROZEN for 0.1, pending founder sign-off (sign-off is a gate;
-this document does not claim it). Any change to frozen semantics requires
+Status: FROZEN for 0.1 — founder sign-off recorded 28 Dec 2026. Any change to frozen semantics requires
 a dated founder-approved amendment, conformance-fixture updates, and a
 version bump — never a silent change. G2 must preserve these semantics
 exactly or amend them explicitly.
@@ -51,8 +50,7 @@ exactly or amend them explicitly.
   its own independently validated record; bare status labels never
   satisfy evidence-required obligations; TESTED never satisfies proof;
   UNKNOWN/missing/FAILED/WAIVED/NOT_APPLICABLE/stale/tampered blocks.
-- Intent manifest TOML: ADR 0001 technically recommended, founder
-  approval pending — NOT accepted by this freeze.
+- Intent manifest TOML: ADR 0001 ACCEPTED by founder 28 Dec 2026.
 - Oracle existence/containment/identity ≠ independence.
 
 ## Explicitly not frozen / not in 0.1
@@ -64,5 +62,5 @@ pending typed HIR.
 
 ## Sign-off
 
-- [ ] Founder semantics-freeze sign-off (name/date)
-- [ ] Founder ADR 0001 / TOML acceptance (name/date)
+- [x] Founder semantics-freeze sign-off — Riyyan, 28 Dec 2026
+- [x] Founder ADR 0001 / TOML acceptance — Riyyan, 28 Dec 2026

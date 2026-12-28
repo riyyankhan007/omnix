@@ -1,9 +1,7 @@
 # G2 Rust frontend/IR — architecture & execution plan (PLAN ONLY)
 
-Status: prepared in parallel per founder directive. G2 implementation NOT
-started; begins only after G1 gates pass (evidence-policy defects closed,
-0.1 semantics freeze + ADR 0001 founder sign-off, macOS CI green on final
-exact G1 SHA) and founder G2 approval. PR #1 stays draft until then.
+Status: APPROVED and started 28 Dec 2026 after G1 completion at a70e9b0
+(PR #1 merged 88b87e4). Implementation status: docs/G2.md.
 
 ## Goal
 
