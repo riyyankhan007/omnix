@@ -1,4 +1,13 @@
 //! MIR interpreter for differential execution vs Python oracle (not native).
+//!
+//! Execution-step semantics (documented, G2): one step is charged per
+//! MIR instruction executed plus one per block terminator executed,
+//! checked before execution; exceeding the budget traps OMX-LIMIT-007
+//! with output-so-far preserved. Call depth limit 64 (OMX-LIMIT-007).
+//! This is a development safeguard, not a sandbox, and step counts are
+//! implementation-defined: the Python oracle charges per statement/
+//! expression node, so exact step-boundary behaviour may differ while
+//! trap codes and observable output agree (differential-tested).
 use crate::diagnostics::{Diagnostic, Limits, Result, Span};
 use crate::mir::{InstrKind, MirProgram, Terminator};
 use crate::syntax::Value;

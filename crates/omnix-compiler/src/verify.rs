@@ -35,8 +35,56 @@ pub fn verify(p: &MirProgram) -> Result<()> {
             return Err(err(format!("duplicate function {}", f.name), f.span));
         }
     }
-    if !sigs.contains_key("main") {
-        return Err(err("missing main", Span::default()));
+    if p.functions.len() > 10_000 {
+        return Err(err("function count exceeds IR limit", Span::default()));
+    }
+    // Entry point: exactly fn main() -> Unit (frozen 0.1 semantics).
+    let main = p
+        .functions
+        .iter()
+        .find(|f| f.name == "main")
+        .ok_or_else(|| err("missing main", Span::default()))?;
+    if !main.params.is_empty() || main.result != Ty::Unit {
+        return Err(err("main must have signature fn main() -> Unit", main.span));
+    }
+    for f in &p.functions {
+        if f.name.is_empty() || f.name == "print" {
+            return Err(err(format!("invalid function name {}", f.name), f.span));
+        }
+        if f.effects.iter().any(|e| *e != "output") {
+            return Err(err("unknown effect in summary", f.span));
+        }
+        if f.locals.len() > 1_000_000 || f.blocks.len() > 1_000_000 {
+            return Err(err("IR size exceeds limit", f.span));
+        }
+        if f.blocks.iter().map(|b| b.instrs.len()).sum::<usize>() > 4_000_000 {
+            return Err(err("IR instruction count exceeds limit", f.span));
+        }
+        // Params: distinct, non-Unit, exactly the locals flagged param.
+        let mut seen = HashSet::new();
+        for &param in &f.params {
+            if !seen.insert(param) {
+                return Err(err("duplicate param local", f.span));
+            }
+            let l = f
+                .locals
+                .get(param)
+                .ok_or_else(|| err("param local out of range", f.span))?;
+            if l.ty == Ty::Unit {
+                return Err(err("Unit parameter in IR", f.span));
+            }
+            if l.mutable || l.temp {
+                return Err(err("param local marked mutable/temp", f.span));
+            }
+        }
+        for (i, l) in f.locals.iter().enumerate() {
+            if l.param && !seen.contains(&i) {
+                return Err(err("local flagged param but not in params", f.span));
+            }
+            if l.temp && l.param {
+                return Err(err("local both param and temp", f.span));
+            }
+        }
     }
     for f in &p.functions {
         verify_fn(p, f, &sigs)?;
@@ -96,41 +144,108 @@ fn verify_fn(
             }
         }
     }
-    let mut dom: Vec<HashSet<usize>> = (0..n)
-        .map(|i| {
-            if i == 0 {
-                HashSet::from([0])
-            } else if reachable[i] {
-                (0..n).filter(|x| reachable[*x]).collect()
-            } else {
-                HashSet::new()
-            }
-        })
-        .collect();
-    loop {
-        let mut changed = false;
-        for i in 1..n {
-            if !reachable[i] {
+    // Bounded dominator analysis: Cooper et al. iterative idom over
+    // reverse postorder. O(n * iterations) with hard iteration cap;
+    // dominance queries via idom-tree entry/exit intervals, O(1) each.
+    // (Previous HashSet bitsets were O(n^2) memory on adversarial CFG.)
+    let mut postorder: Vec<usize> = Vec::new();
+    {
+        let mut visited = vec![false; n];
+        let mut stack: Vec<(usize, bool)> = vec![(0, false)];
+        while let Some((b, done)) = stack.pop() {
+            if done {
+                postorder.push(b);
                 continue;
             }
-            let ps: Vec<usize> = preds[i].iter().cloned().filter(|x| reachable[*x]).collect();
-            if ps.is_empty() {
+            if visited[b] {
                 continue;
             }
-            let mut new = dom[ps[0]].clone();
-            for pr in &ps[1..] {
-                new = new.intersection(&dom[*pr]).cloned().collect();
+            visited[b] = true;
+            stack.push((b, true));
+            if let Some(t) = &f.blocks[b].term {
+                for succ in successors(t) {
+                    if succ < n && reachable[succ] && !visited[succ] {
+                        stack.push((succ, false));
+                    }
+                }
             }
-            new.insert(i);
-            if new != dom[i] {
-                dom[i] = new;
+        }
+    }
+    let mut rpo_index = vec![usize::MAX; n];
+    for (i, &b) in postorder.iter().rev().enumerate() {
+        rpo_index[b] = i;
+    }
+    let mut idom: Vec<Option<usize>> = vec![None; n];
+    idom[0] = Some(0);
+    fn intersect(mut a: usize, mut b: usize, idom: &[Option<usize>], rpo: &[usize]) -> usize {
+        while a != b {
+            while rpo[a] > rpo[b] {
+                a = idom[a].unwrap();
+            }
+            while rpo[b] > rpo[a] {
+                b = idom[b].unwrap();
+            }
+        }
+        a
+    }
+    let mut changed = true;
+    let mut iterations = 0usize;
+    while changed {
+        changed = false;
+        iterations += 1;
+        if iterations > n + 2 {
+            return Err(err(
+                "dominator analysis did not converge within bound",
+                f.span,
+            ));
+        }
+        for &b in postorder.iter().rev() {
+            if b == 0 {
+                continue;
+            }
+            let mut new_idom: Option<usize> = None;
+            for &pr in &preds[b] {
+                if reachable[pr] && idom[pr].is_some() {
+                    new_idom = Some(match new_idom {
+                        None => pr,
+                        Some(cur) => intersect(pr, cur, &idom, &rpo_index),
+                    });
+                }
+            }
+            if new_idom.is_some() && idom[b] != new_idom {
+                idom[b] = new_idom;
                 changed = true;
             }
         }
-        if !changed {
-            break;
+    }
+    // Idom-tree intervals for O(1) dominance.
+    let mut children: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for b in 1..n {
+        if reachable[b] {
+            if let Some(d) = idom[b] {
+                children[d].push(b);
+            }
         }
     }
+    let (mut tin, mut tout) = (vec![0usize; n], vec![0usize; n]);
+    {
+        let mut timer = 0usize;
+        let mut stack: Vec<(usize, bool)> = vec![(0, false)];
+        while let Some((b, done)) = stack.pop() {
+            if done {
+                tout[b] = timer;
+                timer += 1;
+                continue;
+            }
+            tin[b] = timer;
+            timer += 1;
+            stack.push((b, true));
+            for &c in children[b].iter().rev() {
+                stack.push((c, false));
+            }
+        }
+    }
+    let dominates = |a: usize, b: usize| tin[a] <= tin[b] && tout[b] <= tout[a];
     // Definitions: params in bb0; instr dests.
     let mut defs: HashMap<usize, Vec<(usize, usize)>> = HashMap::new(); // local -> (block,instr idx)
     for &param in &f.params {
@@ -160,6 +275,15 @@ fn verify_fn(
             }
         }
     }
+    for (id, ds) in &defs {
+        let l = &f.locals[*id];
+        if !l.mutable && !l.param && ds.len() > 1 {
+            return Err(err(
+                format!("immutable local %{id} assigned more than once"),
+                f.span,
+            ));
+        }
+    }
     let ty_of = |id: usize, span: Span| -> Result<Ty> {
         f.locals
             .get(id)
@@ -176,7 +300,7 @@ fn verify_fn(
             .ok_or_else(|| err(format!("use of undefined local %{id}"), span))?;
         let dominated = ds
             .iter()
-            .any(|(db, di)| dom[bi].contains(db) && (*db != bi || *di < ii || *di == usize::MAX));
+            .any(|(db, di)| dominates(*db, bi) && (*db != bi || *di < ii || *di == usize::MAX));
         if !dominated {
             return Err(err(
                 format!("use of %{id} not dominated by definition"),
@@ -201,7 +325,11 @@ fn verify_fn(
                 InstrKind::Unary { op, expr } => {
                     check_use(*expr, bi, ii, ins.span)?;
                     let t = ty_of(*expr, ins.span)?;
-                    let want = if *op == "!" { Ty::Bool } else { Ty::Int };
+                    let want = match *op {
+                        "!" => Ty::Bool,
+                        "-" => Ty::Int,
+                        _ => return Err(err(format!("unknown unary op {op}"), ins.span)),
+                    };
                     if t != want {
                         return Err(err("unary operand type mismatch", ins.span));
                     }

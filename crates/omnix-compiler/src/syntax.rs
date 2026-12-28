@@ -370,6 +370,8 @@ struct Parser {
     limits: Limits,
     expr_depth: usize,
     block_depth: usize,
+    diags: Vec<Diagnostic>,
+    recovering: bool,
 }
 impl Parser {
     fn peek(&self) -> &Token {
@@ -414,43 +416,80 @@ impl Parser {
             _ => Err(err("OMX-TYPE-001", format!("unknown type {s}"), span)),
         }
     }
+    fn sync(&mut self) {
+        // COMP-02 recovery: skip to next statement/function boundary.
+        let start = self.i;
+        while self.peek().tok != Tok::Eof {
+            match self.peek().tok {
+                Tok::Op(";") => {
+                    self.take();
+                    break;
+                }
+                Tok::Op("}") | Tok::Fn => break,
+                _ => {
+                    self.take();
+                }
+            }
+        }
+        if self.i == start && self.peek().tok != Tok::Eof && self.peek().tok != Tok::Op("}") {
+            self.take();
+        }
+    }
     fn program(&mut self) -> Result<Vec<Function>> {
         let mut funcs = Vec::new();
         while self.peek().tok != Tok::Eof {
-            let t = self.take();
-            if t.tok != Tok::Fn {
-                return Err(err("OMX-COMP-001", "expected fn", t.span));
-            }
-            let (name, span) = self.need_id()?;
-            self.need_op("(")?;
-            let mut params = Vec::new();
-            if self.peek().tok != Tok::Op(")") {
-                loop {
-                    let (p, ps) = self.need_id()?;
-                    self.need_op(":")?;
-                    let ty = self.typ()?;
-                    params.push((p, ty, ps));
-                    if !self.accept_op(",") {
+            match self.function() {
+                Ok(f) => funcs.push(f),
+                Err(e) => {
+                    if !self.recovering {
+                        return Err(e);
+                    }
+                    self.diags.push(e);
+                    if self.diags.len() >= 20 {
                         break;
+                    }
+                    // Synchronize to next fn.
+                    while self.peek().tok != Tok::Eof && self.peek().tok != Tok::Fn {
+                        self.take();
                     }
                 }
             }
-            self.need_op(")")?;
-            let result = if self.accept_op("->") {
-                self.typ()?
-            } else {
-                Ty::Unit
-            };
-            let body = self.block()?;
-            funcs.push(Function {
-                name,
-                span,
-                params,
-                result,
-                body,
-            });
         }
         Ok(funcs)
+    }
+    fn function(&mut self) -> Result<Function> {
+        let t = self.take();
+        if t.tok != Tok::Fn {
+            return Err(err("OMX-COMP-001", "expected fn", t.span));
+        }
+        let (name, span) = self.need_id()?;
+        self.need_op("(")?;
+        let mut params = Vec::new();
+        if self.peek().tok != Tok::Op(")") {
+            loop {
+                let (p, ps) = self.need_id()?;
+                self.need_op(":")?;
+                let ty = self.typ()?;
+                params.push((p, ty, ps));
+                if !self.accept_op(",") {
+                    break;
+                }
+            }
+        }
+        self.need_op(")")?;
+        let result = if self.accept_op("->") {
+            self.typ()?
+        } else {
+            Ty::Unit
+        };
+        let body = self.block()?;
+        Ok(Function {
+            name,
+            span,
+            params,
+            result,
+            body,
+        })
     }
     fn block(&mut self) -> Result<Vec<Stmt>> {
         self.block_depth += 1;
@@ -473,7 +512,20 @@ impl Parser {
             if self.peek().tok == Tok::Eof {
                 return Err(err("OMX-COMP-001", "unclosed block", self.peek().span));
             }
-            out.push(self.stmt()?);
+            match self.stmt() {
+                Ok(s) => out.push(s),
+                Err(e) => {
+                    if !self.recovering {
+                        return Err(e);
+                    }
+                    self.diags.push(e);
+                    if self.diags.len() >= 20 {
+                        break;
+                    }
+                    self.expr_depth = 0;
+                    self.sync();
+                }
+            }
         }
         self.need_op("}")?;
         Ok(out)
@@ -705,6 +757,8 @@ pub fn parse(source: &str, limits: &Limits) -> Result<Vec<Function>> {
         limits: *limits,
         expr_depth: 0,
         block_depth: 0,
+        diags: Vec::new(),
+        recovering: false,
     }
     .program()?;
     // Iterative AST depth check: long left-deep binary chains.
@@ -777,4 +831,31 @@ pub fn parse_bytes(bytes: &[u8], limits: &Limits) -> Result<Vec<Function>> {
         )
     })?;
     parse(s, limits)
+}
+
+/// COMP-02 parser recovery: bounded multiple diagnostics (max 20),
+/// synchronizing at statement (`;`/`}`) and function (`fn`) boundaries.
+/// Returns recovered functions plus diagnostics; empty diagnostics means
+/// the program parsed cleanly. Lexer/limit errors are single-diagnostic
+/// (token stream cannot be trusted past them).
+pub fn parse_recovering(source: &str, limits: &Limits) -> (Vec<Function>, Vec<Diagnostic>) {
+    if let Err(e) = limits.validate() {
+        return (Vec::new(), vec![e]);
+    }
+    let toks = match lex(source, limits) {
+        Ok(t) => t,
+        Err(e) => return (Vec::new(), vec![e]),
+    };
+    let mut parser = Parser {
+        toks,
+        i: 0,
+        limits: *limits,
+        expr_depth: 0,
+        block_depth: 0,
+        diags: Vec::new(),
+        recovering: true,
+    };
+    let funcs = parser.program().unwrap_or_default();
+    parser.diags.truncate(20);
+    (funcs, parser.diags)
 }
