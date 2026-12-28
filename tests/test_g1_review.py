@@ -65,10 +65,22 @@ class PerObligationPolicyTests(unittest.TestCase):
                        AssuranceStatus.MONITORED):
             ok, reasons = evaluate_policy({"P-1": status}, self.PROOF)
             self.assertFalse(ok, status)
-            self.assertIn("proof required", reasons["P-1"])
+            self.assertIn("bare status label", reasons["P-1"])
 
     def test_proven_satisfies_proof(self):
+        # Bare PROVEN label alone is NOT evidence (defect 2); validated
+        # proof + property_test records conjunctively satisfy (defect 1).
         ok, _ = evaluate_policy({"P-1": AssuranceStatus.PROVEN}, self.PROOF)
+        self.assertFalse(ok)
+        records = [
+            {"kind": "proof", "status": "PROVEN",
+             "evidence": make_evidence({"proof": "p1"}),
+             "inputs": {"proof": "p1"}},
+            {"kind": "property_test", "status": "TESTED",
+             "evidence": make_evidence({"prop": "t1"}),
+             "inputs": {"prop": "t1"}},
+        ]
+        ok, _ = evaluate_policy({"P-1": records}, self.PROOF)
         self.assertTrue(ok)
 
     def test_manifest_property_shape(self):
@@ -90,8 +102,13 @@ class PerObligationPolicyTests(unittest.TestCase):
                   "inputs": {"source": "v2-changed"}}
         ok, reasons = evaluate_policy({"P-1": record}, self.PROOF)
         self.assertFalse(ok)
-        self.assertIn("stale", reasons["P-1"])
-        fresh = dict(record, inputs={"source": "v1"})
+        fresh = [
+            {"kind": "proof", "status": "PROVEN", "evidence": ev,
+             "inputs": {"source": "v1"}},
+            {"kind": "property_test", "status": "TESTED",
+             "evidence": make_evidence({"prop": "t1"}),
+             "inputs": {"prop": "t1"}},
+        ]
         ok, _ = evaluate_policy({"P-1": fresh}, self.PROOF)
         self.assertTrue(ok)
 
@@ -102,9 +119,15 @@ class PerObligationPolicyTests(unittest.TestCase):
         ok, _ = evaluate_policy(
             {"P-2": {"status": "MONITORED", "evidence_kinds": ["unit_test"]}}, req)
         self.assertFalse(ok)
+        # Kind claim without bound evidence is a bare label: blocks.
         ok, _ = evaluate_policy(
             {"P-2": {"status": "MONITORED",
                      "evidence_kinds": ["runtime_contract"]}}, req)
+        self.assertFalse(ok)
+        ok, _ = evaluate_policy(
+            {"P-2": [{"kind": "runtime_contract", "status": "MONITORED",
+                      "evidence": make_evidence({"contract": "c1"}),
+                      "inputs": {"contract": "c1"}}]}, req)
         self.assertTrue(ok)
 
 

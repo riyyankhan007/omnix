@@ -453,15 +453,36 @@ def make_evidence(inputs):
 
 
 def verify_evidence(evidence, inputs):
-    """True only if schema version matches and every bound input is
-    unchanged (value and type); stale/insufficient -> False."""
+    """True only if schema version matches, every bound input is unchanged
+    (value and type), AND per-input hash metadata is intact: evidence.inputs
+    must be exactly {name: sha256(canonical typed encoding of value)} for
+    the supplied inputs. Tampered/extra/missing/malformed per-input hashes,
+    or a malformed digest, reject (stale/insufficient -> False)."""
     try:
         if not isinstance(evidence, Evidence):
             return False
         if evidence.schema_version != EVIDENCE_SCHEMA_VERSION:
             return False
-        return hashlib.sha256(canonical_evidence_bytes(inputs)).hexdigest() == evidence.digest
-    except OmnixG1Error:
+        if not isinstance(evidence.digest, str) or not re.fullmatch(
+                r"[0-9a-f]{64}", evidence.digest):
+            return False
+        if not isinstance(inputs, dict) or not inputs:
+            return False
+        expected_per_input = {
+            k: hashlib.sha256(_encode_value(v)).hexdigest()
+            for k, v in inputs.items()}
+        if not isinstance(evidence.inputs, dict):
+            return False
+        if set(evidence.inputs) != set(expected_per_input):
+            return False
+        for name, digest in expected_per_input.items():
+            recorded = evidence.inputs[name]
+            if not isinstance(recorded, str) or not re.fullmatch(
+                    r"[0-9a-f]{64}", recorded) or recorded != digest:
+                return False
+        return hashlib.sha256(
+            canonical_evidence_bytes(inputs)).hexdigest() == evidence.digest
+    except (OmnixG1Error, TypeError, ValueError):
         return False
 
 
@@ -517,44 +538,63 @@ def _requirement_of(entry):
     _fail("OMX-POLICY-001", f"invalid obligation requirement {entry!r}")
 
 
-def _record_of(raw):
-    """Normalize an obligation record to (status, kinds_present, stale)."""
-    if raw is None:
-        return None, set(), False
+def _status_of(raw):
     if isinstance(raw, AssuranceStatus):
-        return raw, set(), False
+        return raw
     if isinstance(raw, str):
         try:
-            return AssuranceStatus(raw), set(), False
+            return AssuranceStatus(raw)
         except ValueError:
-            return AssuranceStatus.UNKNOWN, set(), False
-    if isinstance(raw, dict):
-        status = raw.get("status")
-        if isinstance(status, str):
-            try:
-                status = AssuranceStatus(status)
-            except ValueError:
-                status = AssuranceStatus.UNKNOWN
-        kinds = raw.get("evidence_kinds") or raw.get("kinds") or ()
-        kinds = {k for k in kinds if isinstance(k, str)}
-        stale = bool(raw.get("stale"))
-        ev, inputs = raw.get("evidence"), raw.get("inputs")
-        if ev is not None:
-            if inputs is None or not verify_evidence(ev, inputs):
-                stale = True
-        return status, kinds, stale
-    return AssuranceStatus.UNKNOWN, set(), False
+            return AssuranceStatus.UNKNOWN
+    return AssuranceStatus.UNKNOWN
+
+
+def _validated_records(raw):
+    """Normalize to (records, bare_status). records: list of dicts
+    {kind, status, evidence, inputs} that are independently validated:
+    known kind, acceptable status for that kind, and evidence bound to
+    inputs passing verify_evidence (incl. per-input hash integrity).
+    A bare status label / kind claim without bound evidence yields no
+    records and is never sufficient for evidence-required obligations."""
+    if raw is None:
+        return [], None
+    if isinstance(raw, (AssuranceStatus, str)):
+        return [], _status_of(raw)
+    entries = raw if isinstance(raw, (list, tuple)) else [raw]
+    records = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        kind = entry.get("kind")
+        if kind not in _EVIDENCE_KINDS:
+            # legacy evidence_kinds claim: unbound label, not a record
+            continue
+        status = _status_of(entry.get("status"))
+        if status not in _KIND_ACCEPT.get(kind, set()):
+            continue
+        if entry.get("stale"):
+            continue
+        ev, inputs = entry.get("evidence"), entry.get("inputs")
+        if ev is None or inputs is None or not verify_evidence(ev, inputs):
+            continue
+        records.append({"kind": kind, "status": status,
+                        "digest": ev.digest})
+    return records, None
 
 
 def evaluate_policy(obligations, required):
     """Per-obligation §8.5 policy. Returns (accepted, reasons).
 
-    required entries: id strings (no evidence-kind constraint), manifest
-    property dicts, or ObligationRequirement. obligations values:
-    AssuranceStatus, status string, or record dict {status, evidence_kinds,
-    stale, evidence+inputs}. UNKNOWN/missing/FAILED/WAIVED/NOT_APPLICABLE/
-    stale/insufficient evidence always block a required obligation. TESTED
-    never satisfies a proof-required obligation.
+    Evidence-required obligations (required_evidence non-empty or
+    proof_required) are CONJUNCTIVE: every required kind needs its own
+    independently validated record {kind, status, evidence, inputs}
+    (distinct evidence digest per kind; one record cannot satisfy two
+    kinds). Bare status labels (AssuranceStatus/str, or kind claims
+    without bound evidence) never satisfy them. Obligations with no
+    evidence requirement accept a bare PROVEN/PROVEN_BOUNDED/TESTED/
+    MONITORED status. UNKNOWN/missing/FAILED/WAIVED/NOT_APPLICABLE/
+    stale/tampered/insufficient always block. TESTED never satisfies
+    proof. G1 assurance foundation only; no G6 proof engine.
     """
     if not isinstance(obligations, dict):
         _fail("OMX-POLICY-001", "obligations must be a dict")
@@ -562,42 +602,45 @@ def evaluate_policy(obligations, required):
     for entry in required:
         req = _requirement_of(entry)
         oid = req.id
+        required_kinds = list(dict.fromkeys(req.required_evidence))
+        if req.proof_required and "proof" not in required_kinds:
+            required_kinds.insert(0, "proof")
         if oid not in obligations:
             reasons[oid] = "missing evidence -> UNKNOWN; blocks release"
             accepted = False
             continue
-        status, kinds, stale = _record_of(obligations[oid])
-        if stale:
-            reasons[oid] = "stale evidence (bound inputs changed); blocks release"
-            accepted = False
-        elif status is None or status is AssuranceStatus.UNKNOWN:
-            reasons[oid] = "UNKNOWN; blocks release"
-            accepted = False
-        elif status in (AssuranceStatus.FAILED, AssuranceStatus.WAIVED,
-                        AssuranceStatus.NOT_APPLICABLE):
-            reasons[oid] = f"{status.value} does not satisfy a required obligation"
-            accepted = False
-        elif req.proof_required or "proof" in req.required_evidence:
-            if status is AssuranceStatus.PROVEN and (
-                    not kinds or "proof" in kinds):
-                reasons[oid] = "PROVEN satisfies proof-required obligation"
+        raw = obligations[oid]
+        if not required_kinds:
+            status = _status_of(raw.get("status") if isinstance(raw, dict) else raw)
+            if status in _ACCEPT_ANY:
+                reasons[oid] = f"{status.value} accepted for this policy"
             else:
-                reasons[oid] = (f"{status.value} insufficient: proof required "
-                                "(TESTED/bounded never satisfies proof)")
+                reasons[oid] = f"{status.value} does not satisfy a required obligation; blocks release"
                 accepted = False
-        elif req.required_evidence:
-            missing = [k for k in req.required_evidence
-                       if status not in _KIND_ACCEPT.get(k, set())
-                       or (kinds and k not in kinds)]
-            if missing:
-                reasons[oid] = (f"{status.value} insufficient evidence for "
-                                f"{missing}; blocks release")
-                accepted = False
+            continue
+        records, bare = _validated_records(raw)
+        if bare is not None:
+            reasons[oid] = (f"bare status label {bare.value} is not evidence; "
+                            f"{required_kinds} each require an independently "
+                            "validated record; blocks release")
+            accepted = False
+            continue
+        by_kind, used_digests = {}, set()
+        for kind in required_kinds:
+            match = next((r for r in records if r["kind"] == kind
+                          and r["digest"] not in used_digests), None)
+            if match is None:
+                by_kind[kind] = None
             else:
-                reasons[oid] = f"{status.value} satisfies {list(req.required_evidence)}"
-        elif status in _ACCEPT_ANY:
-            reasons[oid] = f"{status.value} accepted for this policy"
+                by_kind[kind] = match
+                used_digests.add(match["digest"])
+        missing = [k for k, v in by_kind.items() if v is None]
+        if missing:
+            reasons[oid] = (f"insufficient evidence: no independently validated "
+                            f"record for {missing} (all of {required_kinds} "
+                            "required conjunctively); blocks release")
+            accepted = False
         else:
-            reasons[oid] = f"{status.value} rejects release"
-            accepted = False
+            reasons[oid] = (f"independently validated records satisfy all of "
+                            f"{required_kinds}")
     return accepted, reasons
