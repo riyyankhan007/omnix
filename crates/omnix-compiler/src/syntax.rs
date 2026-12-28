@@ -738,10 +738,12 @@ pub struct Expr {
 fn contract_check_pure(e: &Expr, allow_old: bool) -> Result<()> {
     match &e.kind {
         ExprKind::Call { name, args } => {
-            if allow_old && name == "old" && args.len() == 1 {
-                if matches!(args[0].kind, ExprKind::Name(_)) {
-                    return Ok(());
-                }
+            if allow_old
+                && name == "old"
+                && args.len() == 1
+                && matches!(args[0].kind, ExprKind::Name(_))
+            {
+                return Ok(());
             }
             Err(err(
                 "OMX-COMP-001",
