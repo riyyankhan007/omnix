@@ -1,5 +1,7 @@
 # G4 stabilization audit — arena memory (28 Dec 2026)
 
+> **Status pointer (29 Dec 2026):** historical evidence snapshot. Current per-defect disposition: `docs/G4-DEFECT-DISPOSITION.md` (QA-D10 fixed by alignment + founder conditional approval; several defects below are now FIXED, others PARTIAL — do not read this file as current status).
+
 Scope: `crates/omnix-codegen/src/runtime.c`, `crates/omnix-codegen/src/lib.rs`,
 `crates/omnix-compiler/src/interp.rs`, plus the verifier/builtin/IR-serde
 barriers they rely on (`verify.rs`, `builtins.rs`, `ir_serde.rs`,

@@ -1,0 +1,20 @@
+// G5 spike workload: 2,000,000 non-escaping records, one field mutated
+// through the owning name. Matched in tiers.c (record_churn).
+struct Point {
+    a: Int,
+    b: Int,
+    c: Int,
+    d: Int
+}
+
+fn main() {
+    var total = 0;
+    var i = 0;
+    while i < 2000000 {
+        var p = Point { a: i, b: i + 1, c: i + 2, d: i + 3 };
+        p.b = p.b + 1;
+        total = total + p.a + p.b;
+        i = i + 1;
+    }
+    print(total);
+}

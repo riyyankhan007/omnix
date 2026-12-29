@@ -1,5 +1,20 @@
 # G4 acceptance — benchmark vs G3 + spec checklist (28 Dec 2026)
 
+> **Update 29 Dec 2026 (candidate `b19ebed` content):** the verdict
+> below stands (PARTIAL, unconditional G4 exit NOT accepted), but
+> several blockers/rows are stale and superseded: QA-D10 step
+> counting is FIXED by alignment with founder conditional approval
+> (`docs/G4-D10.md` — interpreter step accounting is explicitly
+> **not a native security boundary**; native has no step limit,
+> deviation DEV-NATIVE-STEP); contracts are implemented
+> runtime-checked (`docs/G4-CONTRACTS.md`, not MISSING); arena
+> retention-until-exit is superseded by the conservative GC with
+> 1 GiB live-byte budget (ADR 0003 addendum 2, `docs/G4-GC-RECOVERY.md`);
+> compile-time regression is fixed by the runtime-object cache
+> (`docs/G4-PERF-QA.md`, warm build ~35 ms). Authoritative current
+> defect state: `docs/G4-DEFECT-DISPOSITION.md`. Benchmark/RSS
+> numbers below are the 28 Dec historical snapshot, not current.
+
 Verdict: **PARTIAL — unconditional G4 exit NOT accepted.** The G4 language/
 runtime surface works and agrees across Python oracle, Rust MIR interpreter
 and native executable, but (1) compile time regressed ~8x vs G3 because every

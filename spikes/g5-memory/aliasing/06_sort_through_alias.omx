@@ -1,0 +1,7 @@
+// G4: 1 (a reordered). Value semantics: 3. SILENT change.
+fn main() {
+    var a: ListInt = [3, 1, 2];
+    var b = a;
+    sort_int(b);
+    print(a[0]);
+}

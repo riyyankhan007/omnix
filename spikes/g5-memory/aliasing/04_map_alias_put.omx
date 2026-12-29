@@ -1,0 +1,7 @@
+// G4: 1. Value semantics: 0. SILENT change.
+fn main() {
+    var m = map_string_int();
+    var m2 = m;
+    map_put(m2, "k", 7);
+    print(len(map_keys(m)));
+}

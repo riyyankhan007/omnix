@@ -543,6 +543,19 @@ static void *omnix_alloc(size_t n,int64_t line,int64_t col){
     if(n>SIZE_MAX-15-sizeof(gc_block))omnix_trap(5,line,col);
     n=(n+15)&~(size_t)15;
     static int gc_atexit_done=0; if(!gc_atexit_done){gc_atexit_done=1;atexit(gc_free_all);}
+    /* Fast path: small slab carve with no collection due, budget
+     * headroom, and no reusable block waiting. Identical accounting
+     * and registration to the general path below. */
+    if(n<=GC_SLAB_MAX&&gc_since<=gc_threshold
+       &&gc_live<=OMNIX_HEAP_BUDGET-(uint64_t)n
+       &&!gc_free_buckets[gc_bucket(n)]&&!gc_overflow_buckets[gc_bucket(n)]){
+        gc_block *b=gc_carve(n);
+        if(b){
+            b->mark=1;b->next=gc_head;gc_head=b;gc_registered++;
+            gc_live+=(uint64_t)b->size;gc_since+=(uint64_t)b->size;
+            return (void*)(b+1);
+        }
+    }
     if(gc_since>gc_threshold)gc_collect();
     /* If an allocation still exceeds the budget after a collection
      * attempt (including an aborted one), trap rather than sweeping

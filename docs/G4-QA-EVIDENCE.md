@@ -1,5 +1,7 @@
 # G4 QA evidence (28 Dec 2026, 12:13–12:44 UTC)
 
+> **Status pointer (29 Dec 2026):** historical evidence snapshot. Current per-defect disposition: `docs/G4-DEFECT-DISPOSITION.md` (QA-D10 fixed by alignment + founder conditional approval; several defects below are now FIXED, others PARTIAL — do not read this file as current status).
+
 Independent QA pass over `~/workspace/omnix-build`. No source was edited by
 this pass; the only files written are this document and
 `benchmarks/g4/qa-results.json` (machine-readable copy of every count

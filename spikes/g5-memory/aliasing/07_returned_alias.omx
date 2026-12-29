@@ -1,0 +1,12 @@
+// G4: 3 (returned value aliases the argument; mutating the result
+// mutates the caller's list). Value semantics: 2, or a move/borrow
+// diagnostic depending on the inferred signature. SILENT or LOUD.
+fn identity(xs: ListInt) -> ListInt {
+    return xs;
+}
+fn main() {
+    var a: ListInt = [1, 2];
+    var b = identity(a);
+    push_int(b, 3);
+    print(len(a));
+}

@@ -1,0 +1,9 @@
+// NO BREAK: strings are immutable in G4, rebinding t never affected s.
+// Prints "hello" under both models. String is already value-like;
+// only its storage (SSO/COW) is a G5 question, not its semantics.
+fn main() {
+    var s = "hello";
+    var t = s;
+    t = t + " world";
+    print(s);
+}

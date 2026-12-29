@@ -31,6 +31,10 @@ PROGRAMS = {
   "fn main(){var c=0;var i=0;while i<200000{let s=\"hello\"+\" \"+\"omnix\";if s==\"hello omnix\"{c=c+1;}i=i+1;}print(c);}",
   "#include <stdio.h>\n#include <string.h>\nint main(){long c=0;char buf[64];for(long i=0;i<200000;i++){snprintf(buf,sizeof buf,\"%s %s\",\"hello\",\"omnix\");if(strcmp(buf,\"hello omnix\")==0)c++;}printf(\"%ld\\n\",c);}",
   "fn main(){let mut c=0;for _ in 0..200000{let s=\"hello\".to_string()+\" \"+\"omnix\";if s==\"hello omnix\"{c+=1;}}println!(\"{c}\");}"),
+ "string_var_concat_eq_200k": (
+  "fn main(){var c=0;var i=0;let a=\"hello\";let b=\"omnix\";while i<200000{let s=a+\" \"+b;if s==\"hello omnix\"{c=c+1;}i=i+1;}print(c);}",
+  "#include <stdio.h>\n#include <string.h>\nint main(){long c=0;char buf[64];const char*a=\"hello\";const char*b=\"omnix\";for(long i=0;i<200000;i++){snprintf(buf,sizeof buf,\"%s %s\",a,b);if(strcmp(buf,\"hello omnix\")==0)c++;}printf(\"%ld\\n\",c);}",
+  "fn main(){let mut c=0;let a=\"hello\";let b=\"omnix\";for _ in 0..200000{let s=a.to_string()+\" \"+b;if s==\"hello omnix\"{c+=1;}}println!(\"{c}\");}"),
  "fib_recursive_24": (
   "fn fib(n:Int)->Int{if n<2{return n;}return fib(n-1)+fib(n-2);}fn main(){print(fib(24));}",
   "#include <stdio.h>\n#include <stdint.h>\n__attribute__((noinline)) int64_t fib(int64_t n){if(n<2)return n;return fib(n-1)+fib(n-2);}int main(){printf(\"%lld\\n\",(long long)fib(24));}",

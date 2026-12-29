@@ -1,13 +1,32 @@
 # ADR 0004 — G5 memory architecture: hybrid stack / owned / region / shared / selective-GC
 
-Status: **PROPOSED — not accepted.** Founder decision required.
+Status: **CONDITIONALLY APPROVED FOR RESEARCH ONLY** (founder,
+29 Dec 2026). The research direction — hybrid tiers, escape analysis,
+selective-GC study, matched benchmarking — is approved. The breaking
+aliasing → value-semantics change (§2, §7) is **explicitly NOT
+approved**; it needs its own founder decision with the compatibility
+evidence in `spikes/g5-memory/COMPATIBILITY.md`. No phase in §9 is
+authorised to land by this status; each still needs its gate.
 Date: 29 Dec 2026. Supersedes nothing; ADR 0003 (G4 conservative GC)
-remains the implemented model until this ADR is accepted and its
-phases land behind their own gates. No G4 code, `runtime.c`, compiler
+remains the implemented model. No G4 code, `runtime.c`, compiler
 or workflow change is authorised by this document.
 Evidence: isolated spike `spikes/g5-memory/` (bench.c, escape.py,
-results.json, RESULTS.md). Requirements touched: MEM-01..MEM-10,
-PR-03, PR-05, PR-10, CON-01..CON-04, LANG-10, LANG-15, FFI-01.
+results.json, RESULTS.md; actual-compiler benchmarks omnix/*.omx +
+tiers.c + run_omnix_bench.py → OMNIX_RESULTS.md; executable aliasing
+cases aliasing/*.omx + check_aliasing.py; COMPATIBILITY.md).
+Requirements touched: MEM-01..MEM-10, PR-03, PR-05, PR-10,
+CON-01..CON-04, LANG-10, LANG-15, FFI-01.
+
+Correction 29 Dec 2026: §1's "interior pointers are not roots" is
+stale — the GC recovery (`docs/G4-GC-RECOVERY.md`) made interior and
+one-past-the-end addresses roots, with fail-closed collection. The
+founder conditional approval of QA-D10 step alignment
+(`docs/G4-D10.md`) does **not** accept this ADR, start G5, or change
+the native deviation it records: interpreter step accounting is not
+a native security boundary and native has no step limit
+(DEV-NATIVE-STEP), so any G5 design claiming CPU/DoS bounds must
+address native fuel explicitly rather than inheriting interpreter
+accounting.
 
 ## 1. Context: where G4 actually stands
 
@@ -182,6 +201,22 @@ Disadvantages demonstrated, not hidden:
   (false escape) silently demotes stack→owned→shared; the spike
   measures none of that risk.
 
+### 4.1 Actual Omnix compiler benchmarks (not only hand C)
+
+`spikes/g5-memory/omnix/*.omx` compiled with `omnix-rs build` and run
+natively, vs matched prototype tiers (`tiers.c`, same counts/work,
+checksums asserted identical; median of 5, shared machine, full table
++ build times/binary sizes in OMNIX_RESULTS.md). Headline shape:
+non-escaping churn (list/record/string), request-shaped allocation and
+live-set churn are where the real G4 runtime pays most against
+stack/region/hybrid tiers and carries a tens-of-MiB RSS floor at
+~zero live data; `share` is the counter-case where G4 aliasing (bare
+pointer copy) beats atomic-RC and clone tiers, and value semantics
+only matches it if borrow inference elides the copy (unproven).
+`request_map` is an Omnix-only baseline (no honest matched C tier).
+Tier rows remain upper bounds: one C block vs Omnix container+impl,
+no bounds checks, exact GC roots favouring the gc replica.
+
 ## 5. Concurrency, async, races, cleanup
 
 - **Threads**: values move between threads if their type is
@@ -251,14 +286,40 @@ Disadvantages demonstrated, not hidden:
   compiled-in precise collector over linear memory or mapped to
   host WasmGC where available; semantics identical, profile-gated.
 
-## 7. Migration from G4 semantics (breaking, must be founder-approved)
+## 7. Migration from G4 semantics (breaking, NOT approved)
+
+Executable evidence: `spikes/g5-memory/aliasing/*.omx` +
+`check_aliasing.py` (10 cases, G4 outputs verified natively;
+full analysis in COMPATIBILITY.md §1–2). Findings that sharpen
+this section beyond the original sketch:
+
+- The dominant breakage mode is **silent**: list/record/map alias
+  mutation, nested list-in-record, sort-through-alias, returned
+  alias and the two-names-one-buffer pattern (6–8 of 10 cases)
+  compile unchanged and print different answers. Only callee
+  mutation of a parameter is reliably loud (borrow-by-default
+  diagnostic), and `let`-alias mutation is loud only if `let` is
+  made deeply immutable — a decision in itself (§11).
+- Corpus dependence is concrete, not hypothetical:
+  `examples/g4/stress_bounded.omx` relies on aliasing by design with
+  an externally recomputed checksum contract, and
+  `aliasing_and_bounds` in the compiler tests asserts it.
+- Two non-breaks matter: String is already value-like, and identity
+  is unobservable in G4 (`==` on collections is rejected), so no
+  identity-comparison code exists to break. Cycles are also not
+  constructible in the G4 surface (`List<ListInt>`,
+  `Option<Record>` rejected), so cycle collection is insurance for
+  future types, not load-bearing today.
 
 1. Aliasing → value semantics changes observable behaviour:
    `let b = a; b.push(x)` no longer mutates `a` for List/Map/Record.
    G4 tests/examples relying on aliasing must be migrated;
    a `--compat=g4-aliasing` profile keeps the conservative GC and
    old semantics for one milestone, then is removed or kept as a
-   documented legacy profile — founder decision.
+   documented legacy profile — founder decision, not yet taken.
+   Required before any flip (COMPATIBILITY.md §5.3): aliasing lint
+   with suggested fixes run over the corpus, dual-semantics
+   differential oracle, per-package edition marker.
 2. Move errors become possible where G4 always aliased. Mitigation:
    COW makes most copies cheap, borrow-by-default parameters avoid
    most moves, diagnostics suggest `.clone()`/`Shared` explicitly.
@@ -351,7 +412,12 @@ on top of Send/Sync.
 ## 11. Risks and open founder decisions
 
 1. Approve breaking aliasing→value semantics + compat-profile
-   lifetime? (Blocks G5.1.)
+   lifetime? (Blocks G5.1.) **Status 29 Dec 2026: NOT approved.**
+   Research direction conditionally approved; this decision is
+   explicitly reserved, with COMPATIBILITY.md as the evidence base.
+   Includes the deep-`let` (loud) vs COW-`let` (silent) sub-decision
+   and whether threading may ship before this decision (proposal:
+   only over owned/`Shared` values, COMPATIBILITY.md §3.1).
 2. Explicit `Shared<T>`/`Gc<T>` in types, or inference with
    diagnostics only? Proposal: explicit, inference suggests.
 3. Is selective Gc in G5 scope, or research until demand is shown?
@@ -367,10 +433,24 @@ on top of Send/Sync.
    code slower than G4 GC (spike share workload). Accepted,
    measured, documented — not hidden.
 
+## 12. Conditional approval scope (29 Dec 2026)
+
+Approved: research and prototyping in `spikes/g5-memory/` and this
+ADR — escape/tier analysis design, matched actual-compiler
+benchmarks, compatibility/concurrency/FFI constraint analysis, and
+the stable-and-explicit ownership proposal (COMPATIBILITY.md §5:
+observable semantics explicit in types/signatures and frozen; tier
+assignment unobservable and free to improve per release).
+Not approved: breaking aliasing/value-semantics change, any G4
+code/runtime/compiler change, any §9 phase landing, merge or
+release. G5.0 (diagnostic-only escape analysis) is the first phase
+that would need separate authorisation, precisely because it is the
+last one with zero semantic risk.
+
 ## References
 ADR 0003 (G4 memory model + addenda); REQUIREMENTS.md MEM/CON/FFI;
-OMNIX-QUALITY-STANDARD.md; spikes/g5-memory/{README,RESULTS}.md,
-results.json. External models per primary documentation: Rust
+OMNIX-QUALITY-STANDARD.md; spikes/g5-memory/{README,RESULTS,OMNIX_RESULTS,COMPATIBILITY}.md,
+results.json, omnix_results.json, check_aliasing.py. External models per primary documentation: Rust
 ownership/borrowing and Rc/Arc/Weak; Oracle HotSpot GC Tuning Guide
 (G1 generational mostly-concurrent evacuating, ZGC concurrent
 low-latency at throughput cost); Go GC (concurrent tri-colour

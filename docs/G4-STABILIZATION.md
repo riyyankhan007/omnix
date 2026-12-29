@@ -1,5 +1,7 @@
 # G4 stabilization — Windows stack-overflow fix (28 Dec 2026)
 
+> **Status pointer (29 Dec 2026):** historical evidence snapshot. Current per-defect disposition: `docs/G4-DEFECT-DISPOSITION.md` (QA-D10 fixed by alignment + founder conditional approval; several defects below are now FIXED, others PARTIAL — do not read this file as current status).
+
 ## Root cause (run 52285829545, job 161696971122, candidate cd48616)
 
 Differential failed 417/419 on `fuzz/deep_not.omx` and

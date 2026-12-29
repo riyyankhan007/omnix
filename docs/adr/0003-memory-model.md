@@ -71,3 +71,24 @@ single-threaded; pauses proportional to registry size. MIR interpreter
 uses Rc (cycles in interpreter values are not constructible in G4
 types); Python oracle uses host GC. Ownership/borrowing remains a
 possible future refinement, not a prerequisite for bounded memory.
+
+## Addendum 3 — 29 Dec 2026 (GC recovery + D10 boundary)
+
+- Interior pointers and one-past-the-end addresses **are** roots now;
+  addendum 2's "interior pointers are not roots" is superseded by
+  `docs/G4-GC-RECOVERY.md` (sorted interval index, fail-closed
+  collection on metadata/stack-bounds failure, live-byte accounting
+  by registered capacity, checked size arithmetic). Conservative
+  retention (stale address-shaped words) remains; premature free is
+  the failure mode the design refuses, at the cost of retention.
+- Execution-step accounting (QA-D10, aligned across the Python
+  oracle and Rust MIR interpreter, founder conditional approval
+  29 Dec 2026, `docs/G4-D10.md`) is an interpreter development
+  safeguard only. It is **not a native security boundary**: the
+  native engine has no step limit (deviation DEV-NATIVE-STEP), so
+  native CPU time and output volume are unbounded; only live heap
+  is bounded, by the 1 GiB live-byte budget above. No memory-safety
+  or DoS claim in this ADR rests on step accounting.
+- Status remains: implemented in G4 candidate, founder review
+  pending for unconditional G4 exit. The D10 conditional approval
+  does not accept this ADR unconditionally, merge G4, or start G5.

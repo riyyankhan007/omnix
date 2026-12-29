@@ -1,0 +1,12 @@
+// G5 spike workload: 2,000,000 non-escaping 8-element lists.
+// Matched in tiers.c (churn_list). Checksum must agree across all tiers.
+fn main() {
+    var total = 0;
+    var i = 0;
+    while i < 2000000 {
+        var xs: ListInt = [i, i + 1, i + 2, i + 3, i + 4, i + 5, i + 6, i + 7];
+        total = total + xs[0] + xs[7] + len(xs);
+        i = i + 1;
+    }
+    print(total);
+}

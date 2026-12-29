@@ -82,6 +82,18 @@ impl MirProgram {
     }
 }
 
+fn const_string(e: &HirExpr) -> Option<String> {
+    match &e.kind {
+        HirExprKind::Literal(Value::String(s)) => Some(s.clone()),
+        HirExprKind::Binary { op, left, right } if *op == "+" => {
+            let mut l = const_string(left)?;
+            l.push_str(&const_string(right)?);
+            Some(l)
+        }
+        _ => None,
+    }
+}
+
 struct Builder {
     locals: Vec<MirLocal>,
     blocks: Vec<Block>,
@@ -168,6 +180,20 @@ impl Builder {
                 d
             }
             HirExprKind::Binary { op, left, right } => {
+                // Constant-fold literal string concatenation: strings are
+                // immutable, so "a"+"b" is exactly the literal "ab" with
+                // no allocation, trap, or observable difference (length
+                // limits apply to runtime values; a folded literal is
+                // already bounded by source size). Non-constant operands
+                // keep the checked runtime concat path unchanged.
+                if *op == "+" {
+                    if let Some(s) = const_string(e) {
+                        let d = self.temp(e.ty);
+                        self.emit(Some(d), InstrKind::Const(Value::String(s)), e.span);
+                        return d;
+                    }
+                }
+                let _ = (left, right);
                 self.mir_expr_7_hirexprkind_binary_op_left_right(e)
             }
         }

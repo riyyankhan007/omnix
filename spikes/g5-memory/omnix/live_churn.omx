@@ -1,0 +1,20 @@
+// G5 spike workload: one long-lived 200,000-element list held across
+// 1,000,000 non-escaping 8-element list allocations. Tests whether
+// churn rescans / retains against a large live set. Matched in
+// tiers.c (live_churn).
+fn main() {
+    var live: ListInt = [];
+    var j = 0;
+    while j < 200000 {
+        push_int(live, j);
+        j = j + 1;
+    }
+    var total = 0;
+    var i = 0;
+    while i < 1000000 {
+        var xs: ListInt = [i, i + 1, i + 2, i + 3, i + 4, i + 5, i + 6, i + 7];
+        total = total + xs[0] + xs[7] + len(xs);
+        i = i + 1;
+    }
+    print(total + live[12345] + len(live));
+}
