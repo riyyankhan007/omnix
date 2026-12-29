@@ -1,13 +1,19 @@
 //! MIR interpreter for differential execution vs Python oracle (not native).
 //!
-//! Execution-step semantics (documented, G2): one step is charged per
-//! MIR instruction executed plus one per block terminator executed,
-//! checked before execution; exceeding the budget traps OMX-LIMIT-007
-//! with output-so-far preserved. Call depth limit 64 (OMX-LIMIT-007).
-//! This is a development safeguard, not a sandbox, and step counts are
-//! implementation-defined: the Python oracle charges per statement/
-//! expression node, so exact step-boundary behaviour may differ while
-//! trap codes and observable output agree (differential-tested).
+//! Execution-step semantics (QA-D10, docs/G4-D10.md): one step is
+//! charged, before the charged action, for (a) entry into a user
+//! function call including main (call-depth check first, limit 64),
+//! and (b) entry into a loop-header block, i.e. each while-condition
+//! evaluation including the final false one and each for-iteration
+//! test including the final exhaustion test. Instructions,
+//! terminators, builtins and print charge nothing. The Python oracle
+//! charges the identical source-level events, so stdout before an
+//! OMX-LIMIT-007 trap is identical in both engines for every budget;
+//! exceeding the budget traps with output-so-far preserved. A loop
+//! header is a block that is the target of an edge from a block it
+//! dominates (back edge); break edges target the loop exit, which
+//! does not dominate the loop body, so they charge nothing. This is
+//! a development safeguard, not a sandbox.
 use crate::diagnostics::{Diagnostic, Limits, Result, Span};
 use crate::mir::{InstrKind, MirProgram, Terminator};
 use crate::syntax::{format_float, Value};
@@ -25,6 +31,9 @@ pub struct Interpreter<'a> {
     depth: usize,
     limits: Limits,
     pub args: Vec<Option<String>>,
+    /// Per function (parallel to `prog.functions`), per block: is this
+    /// block a loop header whose entry charges one step?
+    headers: Vec<Vec<bool>>,
 }
 impl<'a> Interpreter<'a> {
     pub fn new(prog: &'a MirProgram, steps: u64, limits: Limits) -> Result<Self> {
@@ -42,6 +51,7 @@ impl<'a> Interpreter<'a> {
             depth: 0,
             limits,
             args: Vec::new(),
+            headers: prog.functions.iter().map(loop_headers).collect(),
         })
     }
     fn tick(&mut self, span: Span) -> Result<()> {
@@ -56,19 +66,23 @@ impl<'a> Interpreter<'a> {
         Ok(())
     }
     fn call(&mut self, name: &str, args: Vec<Value>, span: Span) -> Result<Value> {
-        let f = self
+        let idx = self
             .prog
-            .get(name)
+            .functions
+            .iter()
+            .position(|f| f.name == name)
             .ok_or_else(|| err("OMX-RUNTIME-003", "unknown function", span))?;
         if self.depth >= 64 {
             return Err(err("OMX-LIMIT-007", "call depth limit exceeded", span));
         }
+        self.tick(span)?;
         self.depth += 1;
-        let r = self.exec(f, args);
+        let r = self.exec(idx, args);
         self.depth -= 1;
         r
     }
-    fn exec(&mut self, f: &crate::mir::MirFunction, args: Vec<Value>) -> Result<Value> {
+    fn exec(&mut self, idx: usize, args: Vec<Value>) -> Result<Value> {
+        let f: &'a crate::mir::MirFunction = &self.prog.functions[idx];
         let mut locals: Vec<Option<Value>> = vec![None; f.locals.len()];
         for (id, v) in f.params.iter().zip(args) {
             locals[*id] = Some(v);
@@ -76,8 +90,10 @@ impl<'a> Interpreter<'a> {
         let mut bi = 0usize;
         loop {
             let block = &f.blocks[bi];
+            if self.headers[idx][bi] {
+                self.tick(block.span)?;
+            }
             for ins in &block.instrs {
-                self.tick(ins.span)?;
                 let get = |locals: &Vec<Option<Value>>, id: usize| -> Result<Value> {
                     locals[id].clone().ok_or_else(|| {
                         err("OMX-RUNTIME-003", "use of uninitialized local", ins.span)
@@ -128,7 +144,6 @@ impl<'a> Interpreter<'a> {
                     locals[d] = Some(v);
                 }
             }
-            self.tick(block.span)?;
             match block.term.as_ref().unwrap() {
                 Terminator::Goto(t) => bi = *t,
                 Terminator::Branch { cond, yes, no } => match locals[*cond] {
@@ -152,6 +167,141 @@ impl<'a> Interpreter<'a> {
             }
         }
     }
+}
+
+/// Loop headers of one function: blocks targeted by an edge from a
+/// block they dominate (a back edge). Source lowering creates exactly
+/// one such header per while/for loop; if/match/short-circuit merges
+/// and loop exits do not dominate their predecessors, so they are not
+/// headers. Dominators use the Cooper et al. iterative algorithm over
+/// reverse postorder (O(blocks) memory); unreachable blocks are never
+/// headers and their edges are ignored.
+fn loop_headers(f: &crate::mir::MirFunction) -> Vec<bool> {
+    let n = f.blocks.len();
+    let mut headers = vec![false; n];
+    if n == 0 {
+        return headers;
+    }
+    let succs: Vec<Vec<usize>> = f
+        .blocks
+        .iter()
+        .map(|b| {
+            let mut v = Vec::new();
+            match &b.term {
+                Some(Terminator::Goto(t)) if *t < n => v.push(*t),
+                Some(Terminator::Branch { yes, no, .. }) => {
+                    if *yes < n {
+                        v.push(*yes);
+                    }
+                    if *no < n && no != yes {
+                        v.push(*no);
+                    }
+                }
+                _ => {}
+            }
+            v
+        })
+        .collect();
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (u, ss) in succs.iter().enumerate() {
+        for &s in ss {
+            preds[s].push(u);
+        }
+    }
+    // Iterative DFS from entry: postorder numbering (root highest).
+    let mut po = vec![usize::MAX; n];
+    let mut postorder: Vec<usize> = Vec::new();
+    let mut stack: Vec<(usize, usize)> = vec![(0, 0)];
+    let mut seen = vec![false; n];
+    seen[0] = true;
+    while let Some(&(u, i)) = stack.last() {
+        if i < succs[u].len() {
+            let s = succs[u][i];
+            stack.last_mut().unwrap().1 += 1;
+            if !seen[s] {
+                seen[s] = true;
+                stack.push((s, 0));
+            }
+        } else {
+            po[u] = postorder.len();
+            postorder.push(u);
+            stack.pop();
+        }
+    }
+    // Immediate dominators over reachable blocks.
+    let mut idom = vec![usize::MAX; n];
+    idom[0] = 0;
+    let intersect = |mut a: usize, mut b: usize, idom: &[usize]| -> usize {
+        while a != b {
+            while po[a] < po[b] {
+                a = idom[a];
+            }
+            while po[b] < po[a] {
+                b = idom[b];
+            }
+        }
+        a
+    };
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &u in postorder.iter().rev() {
+            if u == 0 {
+                continue;
+            }
+            let mut new_idom = usize::MAX;
+            for &p in &preds[u] {
+                if idom[p] != usize::MAX {
+                    new_idom = if new_idom == usize::MAX {
+                        p
+                    } else {
+                        intersect(p, new_idom, &idom)
+                    };
+                }
+            }
+            if new_idom != usize::MAX && idom[u] != new_idom {
+                idom[u] = new_idom;
+                changed = true;
+            }
+        }
+    }
+    // Dominator-tree entry/exit times for O(1) dominance queries.
+    let mut children: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for u in 1..n {
+        if seen[u] && idom[u] != usize::MAX {
+            children[idom[u]].push(u);
+        }
+    }
+    let mut tin = vec![usize::MAX; n];
+    let mut tout = vec![usize::MAX; n];
+    let mut timer = 0usize;
+    let mut stack: Vec<(usize, usize)> = vec![(0, 0)];
+    while let Some(&(u, i)) = stack.last() {
+        if i == 0 {
+            tin[u] = timer;
+            timer += 1;
+        }
+        if i < children[u].len() {
+            let c = children[u][i];
+            stack.last_mut().unwrap().1 += 1;
+            stack.push((c, 0));
+        } else {
+            tout[u] = timer;
+            timer += 1;
+            stack.pop();
+        }
+    }
+    for (u, ss) in succs.iter().enumerate() {
+        if !seen[u] {
+            continue;
+        }
+        for &h in ss {
+            if seen[h] && tin[h] <= tin[u] && tout[u] <= tout[h] {
+                headers[h] = true;
+            }
+        }
+    }
+    headers
 }
 
 pub fn display(v: &Value) -> String {

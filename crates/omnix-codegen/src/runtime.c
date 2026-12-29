@@ -21,11 +21,17 @@
 #elif defined(__APPLE__)
 #include <pthread.h>
 #elif defined(_WIN32)
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0602 /* GetCurrentThreadStackLimits: Windows 8+ */
+#endif
 #include <windows.h>
 #endif
 #ifdef _WIN32
 #include <io.h>
 #include <fcntl.h>
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
 #endif
 
 typedef struct { uint64_t len; char bytes[]; } omnix_string;
@@ -55,111 +61,530 @@ void omnix_trap(int64_t code,int64_t line,int64_t column){
     fprintf(stderr,"%lld:%lld: %s: %s\n",(long long)line,(long long)column,name,msg);
     fflush(stderr); exit(101);
 }
-/* Conservative mark-sweep reclamation (hybrid foundation, ADR 0003).
+/* Conservative mark-sweep reclamation (hybrid foundation, ADR 0003;
+ * recovery design in docs/G4-GC-RECOVERY.md, which supersedes the
+ * ADR addendum line "interior pointers are not roots").
+ *
  * Every heap block carries a header and is in a registry list. When
- * allocation since the last collection exceeds max(16 MiB, 2x live bytes),
- * roots are scanned: callee-saved registers (setjmp), the whole main
- * stack, and every word of every registered block (conservative: any
- * word equal to a block start, or pointing inside a block, marks it).
- * Unmarked blocks go to size-class free lists (capped; excess returns
- * to the OS) and are reused, so RSS tracks live data, not history.
- * Allocation budget applies to live bytes after collection. */
-typedef struct gc_block { struct gc_block *next; size_t size; uint64_t mark; uint64_t pad; } gc_block; /* 32B: data 16-aligned */
+ * allocation since the last collection exceeds the threshold
+ * (max(32 MiB, 2x live bytes), capped at 512 MiB), roots are scanned:
+ * callee-saved registers (setjmp), the main-thread stack, and every
+ * word of every marked heap block. A scanned word marks a block when
+ * it equals the block start, points anywhere inside the block at any
+ * byte offset (interior pointers are roots; no alignment requirement),
+ * or equals the one-past-the-end address, in which case both
+ * neighbouring blocks (the one ending there and any block starting
+ * there) are marked. Unmarked blocks go to size-class free lists
+ * (capped; excess returns to the OS) and are reused, so RSS tracks
+ * live data, not history. Small blocks (<=1 KiB) are slab-carved from
+ * 64 KiB chunks (see GC_SLAB_MAX below); swept chunk blocks that
+ * exceed the free-list cap wait in overflow buckets for reuse, and
+ * fully-dead chunks are released to the OS, keeping retention
+ * bounded. The 1 GiB allocation budget applies to live
+ * bytes (registered block capacities) after collection.
+ *
+ * Index: each collection makes exactly one metadata allocation holding
+ * a sorted interval index (registered blocks sorted by data address;
+ * radix-sorted for large registries, using the worklist half as
+ * scratch) plus a mark worklist with capacity equal to the block
+ * count. Marking
+ * binary-searches the rightmost interval start <= candidate (with a
+ * min/max prefilter) and range-checks it, so interior and
+ * one-past-the-end words are found. After that single allocation,
+ * marking and sweeping allocate nothing: each block is pushed onto the
+ * worklist at most once (only on the unmarked->marked transition), so
+ * the worklist can never overflow or drop a push.
+ *
+ * Fail-closed: if the metadata allocation fails, or stack bounds
+ * cannot be established, the collection is aborted before any mark is
+ * cleared and nothing is swept; live-byte accounting is untouched.
+ * Aborts back off (allocation counter reset, threshold doubled up to
+ * the cap) so a failing allocator is not retried on every allocation.
+ * If an allocation still exceeds the live-byte budget after an aborted
+ * collection, it traps OMX-RUNTIME-005 rather than sweeping blind.
+ *
+ * Threading/globals contract: the runtime is single-threaded. Roots
+ * are the main thread's registers/stack plus the heap graph reachable
+ * from them. No global holds a heap pointer (g_argv points at the C
+ * argv, the map seed is an integer); adding threads or heap-pointer
+ * globals requires registering them as roots first, or their blocks
+ * may be reclaimed. The stack is assumed to grow down (true on all
+ * supported targets: x86-64 and AArch64, Linux/macOS/Windows).
+ * Conservative roots may retain a block whose address bit-pattern
+ * remains in a register/stack slot/data word: retention, never
+ * premature free. */
+typedef struct gc_block { struct gc_block *next; size_t size; uint64_t mark; uint64_t pad; } gc_block; /* 32B: data 16-aligned; pad = owning slab chunk or 0 (malloc block) */
 static gc_block *gc_head=NULL;
 static gc_block *gc_free_buckets[257]={0}; /* size/16 classes to 4KiB, [256]=large */
-static uint64_t gc_live=0, gc_since=0, gc_free_bytes=0, gc_collections=0, gc_threshold=33554432;
-static void *gc_stack_base=NULL;
+
+/* Slab chunks for small blocks: blocks with data size <= GC_SLAB_MAX
+ * are carved from 64 KiB chunks (one malloc per ~1-4k small blocks)
+ * instead of one malloc per block. Every carved block still carries
+ * its own gc_block header, is individually registered, marked and
+ * swept exactly like a malloc block; b->pad holds the owning chunk
+ * (0 for a malloc block). A swept chunk block cannot be free()d
+ * individually, so when the free-list cap is full it goes to an
+ * overflow bucket (not counted in gc_free_bytes) and is reused from
+ * there; fully-dead retired chunks are released back to the OS once
+ * overflow retention exceeds GC_OVERFLOW_RELEASE, so retained memory
+ * stays bounded by live data + the free cap + that threshold, not by
+ * peak history. The current (still being carved) chunk is never
+ * released. Chunk header is 32 bytes; carving keeps every block and
+ * its data 16-byte aligned (malloc alignment + 16-multiple sizes). */
+#define GC_CHUNK_BYTES (64u*1024u)
+#define GC_SLAB_MAX 1024u
+#define GC_OVERFLOW_RELEASE (8ULL<<20)
+typedef struct gc_chunk { struct gc_chunk *next; size_t used; size_t carved; size_t dead; } gc_chunk;
+static gc_chunk *gc_chunks=NULL,*gc_chunk_cur=NULL;
+static gc_block *gc_overflow_buckets[257]={0};
+static uint64_t gc_overflow_bytes=0;
+static uint64_t gc_registered=0; /* blocks in the registry list */
+
+static uint64_t gc_live=0, gc_since=0, gc_free_bytes=0;
+static uint64_t gc_collections=0, gc_aborted_collections=0, gc_meta_fail_streak=0;
+static uint64_t gc_threshold=33554432;
+static void *gc_stack_base=NULL;  /* high end of main stack, if known */
+static void *gc_stack_limit=NULL; /* low end of main stack, if known */
+static void *gc_stack_scan_hi=NULL; /* argv address: roots live below it; excludes argv/env/auxv above main */
 #define OMNIX_HEAP_BUDGET (1ULL<<30)
 #define GC_FREE_CAP (32ULL<<20)
-static void gc_free_all(void){
-    while(gc_head){gc_block*n=gc_head->next;free(gc_head);gc_head=n;}
-    for(int i=0;i<257;i++)while(gc_free_buckets[i]){gc_block*n=gc_free_buckets[i]->next;free(gc_free_buckets[i]);gc_free_buckets[i]=n;}
+#define GC_THRESHOLD_MIN (32ULL<<20)
+#define GC_THRESHOLD_MAX (512ULL<<20)
+#ifdef OMNIX_GC_TEST_HOOKS
+/* Deterministic failure injection / allocation counting for
+ * tests/gc_runtime_test.c. Never defined in production builds. */
+static int gc_test_fail_next_metadata=0;
+static uint64_t gc_test_metadata_attempts=0, gc_test_metadata_allocs=0;
+#endif
+/* AddressSanitizer poisons stack redzones and dead slots; a
+ * conservative stack scan must unpoison the scanned range first or it
+ * faults on its own root scan. This deliberately makes the scanned
+ * stack range unpoisoned for the rest of the process. */
+#if defined(__SANITIZE_ADDRESS__)
+#define OMNIX_ASAN 1
+#elif defined(__has_feature)
+# if __has_feature(address_sanitizer)
+#  define OMNIX_ASAN 1
+# endif
+#endif
+#ifdef OMNIX_ASAN
+extern void __asan_unpoison_memory_region(void const volatile *addr,size_t size);
+#endif
+static void gc_unpoison(uintptr_t lo,uintptr_t hi){
+#ifdef OMNIX_ASAN
+    if(hi>lo)__asan_unpoison_memory_region((const void*)lo,(size_t)(hi-lo));
+#else
+    (void)lo;(void)hi;
+#endif
+}
+/* Checked size arithmetic: every allocation size derived from a count,
+ * a length, or a doubling goes through these and traps
+ * OMX-RUNTIME-005 on overflow instead of wrapping. */
+static int gc_add_size(size_t a,size_t b,size_t *out){
+    if(a>SIZE_MAX-b)return 0;
+    *out=a+b;return 1;
+}
+static int gc_mul_size(size_t a,size_t b,size_t *out){
+    if(a&&b>SIZE_MAX/a)return 0;
+    *out=a*b;return 1;
+}
+static size_t omnix_checked_bytes(uint64_t count,size_t elem,size_t header,int64_t line,int64_t col){
+    size_t body=0;
+    if(count>(uint64_t)SIZE_MAX||!gc_mul_size((size_t)count,elem,&body)
+       ||!gc_add_size(body,header,&body))omnix_trap(5,line,col);
+    return body;
+}
+static uint64_t omnix_checked_add_u64(uint64_t a,uint64_t b,int64_t line,int64_t col){
+    if(a>UINT64_MAX-b)omnix_trap(5,line,col);
+    return a+b;
+}
+static uint64_t omnix_checked_mul_u64(uint64_t a,uint64_t b,int64_t line,int64_t col){
+    if(a&&b>UINT64_MAX/a)omnix_trap(5,line,col);
+    return a*b;
+}
+static uint64_t omnix_checked_double_u64(uint64_t v,int64_t line,int64_t col){
+    if(v>UINT64_MAX/2)omnix_trap(5,line,col);
+    return v*2;
 }
 static size_t gc_bucket(size_t n){ size_t i=n/16; return i<256?i:256; }
-static gc_block **gc_table=NULL; static size_t gc_table_cap=0;
-static gc_block **gc_work=NULL; static size_t gc_work_len=0, gc_work_cap=0;
-static void gc_push_work(gc_block*b){ if(gc_work_len==gc_work_cap){ gc_work_cap=gc_work_cap?gc_work_cap*2:1024; gc_work=(gc_block**)realloc(gc_work,gc_work_cap*sizeof(gc_block*)); } if(gc_work)gc_work[gc_work_len++]=b; }
-static size_t gc_hash(uintptr_t v){ v^=v>>33; v*=0xff51afd7ed558ccdULL; v^=v>>33; v*=0xc4ceb9fe1a85ec53ULL; v^=v>>33; return (size_t)(v>>32); }
-static void gc_table_build(void){
-    size_t slots=1024;
-    for(gc_block*b=gc_head;b;b=b->next) slots+=1;
-    size_t cap=1024; while(cap<slots*2)cap*=2;
-    free(gc_table); gc_table=(gc_block**)calloc(cap,sizeof(gc_block*)); gc_table_cap=gc_table?cap:0;
-    if(!gc_table)return;
-    for(gc_block*b=gc_head;b;b=b->next){
-        uintptr_t lo=(uintptr_t)(b+1);
-        size_t i=gc_hash(lo)&(cap-1);
-        while(gc_table[i])i=(i+1)&(cap-1);
-        gc_table[i]=b;
+/* Sorted interval index + worklist, carved from the single metadata
+ * allocation: index in gc_meta[0..count), worklist in
+ * gc_meta[count..2*count). Non-NULL only during a collection (or a
+ * direct index test). */
+static gc_block **gc_meta=NULL;
+static gc_block **gc_index=NULL;
+static gc_block **gc_work=NULL;
+static size_t gc_index_count=0, gc_work_len=0;
+static uintptr_t gc_min_lo=0, gc_max_hi=0;
+static int gc_mark_overflow=0;
+static void gc_free_all(void){
+    while(gc_head){gc_block*n=gc_head->next;if(!gc_head->pad)free(gc_head);gc_head=n;}
+    for(int i=0;i<257;i++){
+        while(gc_free_buckets[i]){gc_block*n=gc_free_buckets[i]->next;if(!gc_free_buckets[i]->pad)free(gc_free_buckets[i]);gc_free_buckets[i]=n;}
+        while(gc_overflow_buckets[i]){gc_block*n=gc_overflow_buckets[i]->next;if(!gc_overflow_buckets[i]->pad)free(gc_overflow_buckets[i]);gc_overflow_buckets[i]=n;}
     }
+    while(gc_chunks){gc_chunk*n=gc_chunks->next;free(gc_chunks);gc_chunks=n;}
+    gc_chunk_cur=NULL;
+    free(gc_meta);gc_meta=NULL;gc_index=NULL;gc_work=NULL;gc_index_count=0;gc_work_len=0;
+    (void)gc_collections;(void)gc_aborted_collections;(void)gc_meta_fail_streak; /* diagnostics, read by tests */
+}
+static uintptr_t gc_block_lo(const gc_block *b){ return (uintptr_t)(b+1); }
+static uintptr_t gc_block_hi(const gc_block *b){ return gc_block_lo(b)+(uintptr_t)b->size; }
+static int gc_block_cmp(const void *a,const void *b){
+    uintptr_t x=gc_block_lo(*(gc_block *const *)a);
+    uintptr_t y=gc_block_lo(*(gc_block *const *)b);
+    return (x>y)-(x<y);
+}
+static gc_block **gc_metadata_alloc(size_t count){
+    size_t bytes;
+    if(!gc_mul_size(count,2*sizeof(gc_block*),&bytes))return NULL;
+#ifdef OMNIX_GC_TEST_HOOKS
+    gc_test_metadata_attempts++;
+    if(gc_test_fail_next_metadata){gc_test_fail_next_metadata=0;return NULL;}
+#endif
+    gc_block **meta=(gc_block**)malloc(bytes);
+#ifdef OMNIX_GC_TEST_HOOKS
+    if(meta)gc_test_metadata_allocs++;
+#endif
+    return meta;
+}
+/* Sort the index by block address (data lo = block+32, same order).
+ * Large indexes use an 8-pass byte radix sort with the worklist half
+ * of the metadata allocation as scratch: O(count) sequential passes,
+ * no comparator callbacks and no allocation (glibc qsort may malloc
+ * a merge buffer). Small indexes keep qsort. Returns 0 if the
+ * registry length does not match count (counter desync): the caller
+ * must abort fail-closed before touching any mark. */
+static int gc_index_build(gc_block **meta,size_t count){
+    gc_meta=meta;gc_index=meta;gc_work=meta+count;
+    gc_index_count=count;gc_work_len=0;gc_mark_overflow=0;
+    size_t i=0;
+    for(gc_block *b=gc_head;b;b=b->next){
+        if(i>=count)return 0;
+        gc_index[i++]=b;
+    }
+    if(i!=count)return 0;
+    if(count<2048){
+        qsort(gc_index,count,sizeof(gc_block*),gc_block_cmp);
+    }else{
+        gc_block **src=gc_index,**dst=gc_work;
+        for(int shift=0;shift<(int)(sizeof(uintptr_t)*8);shift+=8){
+            size_t cnt[256]={0};
+            for(size_t j=0;j<count;j++)cnt[((uintptr_t)src[j]>>shift)&0xFF]++;
+            size_t sum=0;
+            for(int j=0;j<256;j++){size_t c=cnt[j];cnt[j]=sum;sum+=c;}
+            for(size_t j=0;j<count;j++){
+                gc_block *b=src[j];
+                dst[cnt[((uintptr_t)b>>shift)&0xFF]++]=b;
+            }
+            gc_block **t=src;src=dst;dst=t;
+        }
+        /* sizeof(uintptr_t)*8/8 passes is even on 32/64-bit: the
+         * sorted index is back in gc_index. */
+    }
+    gc_min_lo=count?gc_block_lo(gc_index[0]):0;
+    /* Intervals are disjoint and sorted, so hi is monotonic and the
+     * last block's hi is the maximum. */
+    gc_max_hi=count?gc_block_hi(gc_index[count-1]):0;
+    return 1;
+}
+static void gc_index_teardown(void){
+    free(gc_meta);gc_meta=NULL;gc_index=NULL;gc_work=NULL;
+    gc_index_count=0;gc_work_len=0;gc_min_lo=0;gc_max_hi=0;gc_mark_overflow=0;
+}
+static void gc_mark_block(gc_block *b){
+    if(b->mark)return;
+    b->mark=1;
+    if(gc_work_len>=gc_index_count){gc_mark_overflow=1;return;} /* unreachable: capacity==count, each block pushed once; fail-closed if broken */
+    gc_work[gc_work_len++]=b;
 }
 static int gc_mark_ptr(uintptr_t v){
-    if(!v||(v&7))return 0;
-    if(gc_table){
-        size_t i=gc_hash(v)&(gc_table_cap-1);
-        while(gc_table[i]){ gc_block*b=gc_table[i];
-            uintptr_t lo=(uintptr_t)(b+1);
-            if(v>=lo&&v<lo+b->size){ if(b->mark)return 0; b->mark=1; gc_push_work(b); return 1; }
-            i=(i+1)&(gc_table_cap-1);
+    if(!gc_index_count||v<gc_min_lo||v>gc_max_hi)return 0; /* v==gc_max_hi is one-past-the-end of the last block and marks it */
+    /* Binary search: rightmost interval with lo<=v. No alignment
+     * rejection: interior pointers at any byte offset are roots. */
+    size_t lo_i=0,hi_i=gc_index_count;
+    while(lo_i<hi_i){
+        size_t mid=lo_i+(hi_i-lo_i)/2;
+        if(gc_block_lo(gc_index[mid])<=v)lo_i=mid+1; else hi_i=mid;
+    }
+    int marked=0;
+    if(lo_i>0){
+        gc_block *b=gc_index[lo_i-1];
+        if(v<=gc_block_hi(b)){gc_mark_block(b);marked=1;} /* v<hi: base/interior; v==hi: one-past-the-end */
+    }
+    if(lo_i>=2){
+        gc_block *p=gc_index[lo_i-2];
+        if(v==gc_block_hi(p)){gc_mark_block(p);marked=1;} /* neighbour ending where the next block begins */
+    }
+    if(lo_i<gc_index_count&&v==gc_block_lo(gc_index[lo_i])){
+        gc_mark_block(gc_index[lo_i]);marked=1; /* defensive: exact start of the following interval */
+    }
+    return marked;
+}
+static void gc_scan_words(uintptr_t lo,uintptr_t hi){
+    for(uintptr_t p=lo;p<hi;p+=sizeof(uintptr_t)){
+        uintptr_t v;memcpy(&v,(const void*)p,sizeof v);gc_mark_ptr(v);
+    }
+}
+static void gc_stack_bounds(uintptr_t *low,uintptr_t *high){
+#if defined(_WIN32)
+    /* No allocation; low is the current committed stack limit. */
+    ULONG_PTR lo=0,hi=0;
+    GetCurrentThreadStackLimits(&lo,&hi);
+    if(lo&&hi&&hi>lo){*low=(uintptr_t)lo;*high=(uintptr_t)hi;return;}
+#elif defined(__APPLE__)
+    void *base=pthread_get_stackaddr_np(pthread_self());
+    size_t sz=pthread_get_stacksize_np(pthread_self());
+    if(base&&sz){*high=(uintptr_t)base;*low=*high-(uintptr_t)sz;return;}
+#endif
+    /* Linux: bounds cached at omnix_init_args, because
+     * pthread_getattr_np may allocate and collection must not. */
+    *low=(uintptr_t)gc_stack_limit;*high=(uintptr_t)gc_stack_base;
+}
+/* Real stack pointer. Taking the address of a local is not enough
+ * under AddressSanitizer's use-after-return fake stack, where locals
+ * live in a separate mapping; gc_collect detects that case (marker
+ * outside the known stack bounds) and aborts fail-closed, so ASan
+ * builds that need reclamation must run with
+ * detect_stack_use_after_return=0. */
+static uintptr_t gc_current_sp(uintptr_t marker_addr){
+    (void)marker_addr; /* used only on targets without an SP read below */
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    uintptr_t sp;__asm__ volatile("mov %%rsp,%0":"=r"(sp));return sp;
+#elif defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__))
+    uintptr_t sp;__asm__ volatile("mov %0,sp":"=r"(sp));return sp;
+#elif defined(_MSC_VER) && defined(_M_X64)
+    return (uintptr_t)_AddressOfReturnAddress();
+#else
+    return marker_addr;
+#endif
+}
+static void gc_backoff(void){
+    gc_aborted_collections++;
+    gc_since=0; /* do not retry until threshold more bytes are allocated */
+    if(gc_threshold<GC_THRESHOLD_MAX){
+        gc_threshold*=2;
+        if(gc_threshold>GC_THRESHOLD_MAX)gc_threshold=GC_THRESHOLD_MAX;
+    }
+}
+/* Release fully-dead retired chunks to the OS when overflow
+ * retention grows past the threshold. One pass over the dead lists:
+ * releasable chunks are flagged (used=SIZE_MAX, a retired chunk is
+ * never carved again), their blocks are unlinked from the free and
+ * overflow buckets with accounting adjusted, then the chunks are
+ * freed. Runs at the end of a sweep, only when overflow is large. */
+static void gc_release_dead_chunks(void){
+    if(gc_overflow_bytes<=GC_OVERFLOW_RELEASE)return;
+    int any=0;
+    for(gc_chunk *ch=gc_chunks;ch;ch=ch->next){
+        if(ch!=gc_chunk_cur&&ch->carved&&ch->dead==ch->carved){
+            ch->used=SIZE_MAX;any=1;
         }
     }
-    return 0;
-}
-static void gc_scan_words(const uintptr_t*lo,const uintptr_t*hi){
-    for(const uintptr_t*p=lo;p<hi;p++) gc_mark_ptr(*p);
-}
-static void gc_collect(void){
-    gc_collections++;
-    for(gc_block*b=gc_head;b;b=b->next)b->mark=0;
-    gc_table_build();     jmp_buf regs; setjmp(regs);
-    gc_scan_words((const uintptr_t*)regs,(const uintptr_t*)((char*)regs+sizeof regs));
-    volatile char marker=0; (void)marker;
-    const uintptr_t *sp=(const uintptr_t*)((uintptr_t)&marker&~(uintptr_t)7);
-    const uintptr_t *base=(const uintptr_t*)gc_stack_base;
-    if(base&&base>sp) gc_scan_words(sp,base);
-    else gc_scan_words(sp,sp+65536/sizeof(uintptr_t));
-    while(gc_work_len){ gc_block*b=gc_work[--gc_work_len];
-        const uintptr_t*w=(const uintptr_t*)(b+1);
-        size_t words=b->size/sizeof(uintptr_t);
-        for(size_t i=0;i<words;i++) gc_mark_ptr(w[i]);
-    }
-        gc_live=0;
-    gc_block **pp=&gc_head;
-    while(*pp){ gc_block*b=*pp;
-        if(b->mark){ gc_live+=b->size; pp=&b->next; }
-        else { *pp=b->next;
-            if(gc_free_bytes+b->size<=GC_FREE_CAP){ size_t bi=gc_bucket(b->size); b->next=gc_free_buckets[bi]; gc_free_buckets[bi]=b; gc_free_bytes+=b->size; }
-            else free(b);
+    if(!any)return;
+    for(int i=0;i<257;i++){
+        gc_block **pp=&gc_free_buckets[i];
+        while(*pp){
+            gc_block *b=*pp;
+            if(b->pad&&((gc_chunk*)(uintptr_t)b->pad)->used==SIZE_MAX){
+                *pp=b->next;gc_free_bytes-=(uint64_t)b->size;
+            }else pp=&b->next;
+        }
+        pp=&gc_overflow_buckets[i];
+        while(*pp){
+            gc_block *b=*pp;
+            if(b->pad&&((gc_chunk*)(uintptr_t)b->pad)->used==SIZE_MAX){
+                *pp=b->next;gc_overflow_bytes-=(uint64_t)b->size;
+            }else pp=&b->next;
         }
     }
-    gc_since=0;
-    gc_threshold=gc_live>16777216?gc_live*2:33554432;
+    gc_chunk **pp=&gc_chunks;
+    while(*pp){
+        gc_chunk *ch=*pp;
+        if(ch->used==SIZE_MAX){*pp=ch->next;free(ch);}
+        else pp=&ch->next;
+    }
+}
+/* Returns 1 if a collection completed (sweep done), 0 if it aborted
+ * fail-closed (nothing swept, accounting untouched). */
+static int gc_collect(void){
+    size_t count=(size_t)gc_registered;
+    if(count==0){
+        gc_since=0;gc_threshold=GC_THRESHOLD_MIN;gc_meta_fail_streak=0;
+        gc_collections++;return 1;
+    }
+    /* Validate root bounds before touching any mark: without a known
+     * stack range, sweeping could free stack-only roots. */
+    volatile char marker=0;(void)marker;
+    uintptr_t marker_addr=(uintptr_t)&marker;
+    /* volatile: these are live across setjmp below. */
+    volatile uintptr_t sp=gc_current_sp(marker_addr)&~(uintptr_t)(sizeof(uintptr_t)-1);
+    uintptr_t low=0,high=0;
+    gc_stack_bounds(&low,&high);
+    if(low&&high&&(marker_addr<low||marker_addr>=high)){gc_backoff();return 0;} /* fake stack / foreign stack: roots not reliably scannable */
+    volatile uintptr_t scan_lo=sp;
+    volatile uintptr_t scan_hi=high&~(uintptr_t)(sizeof(uintptr_t)-1);
+    if(gc_stack_scan_hi&&(uintptr_t)gc_stack_scan_hi>sp
+       &&(uintptr_t)gc_stack_scan_hi<scan_hi)
+        scan_hi=(uintptr_t)gc_stack_scan_hi&~(uintptr_t)(sizeof(uintptr_t)-1);
+    if(low){
+        uintptr_t aligned_low=(low+(sizeof(uintptr_t)-1))&~(uintptr_t)(sizeof(uintptr_t)-1);
+        if(scan_lo<aligned_low)scan_lo=aligned_low;
+    }
+    if(high<=sp||scan_hi<=scan_lo){gc_backoff();return 0;}
+    gc_block **meta=gc_metadata_alloc(count);
+    if(!meta){gc_meta_fail_streak++;gc_backoff();return 0;}
+    if(!gc_index_build(meta,count)){gc_index_teardown();gc_backoff();return 0;} /* registry/counter desync: never sweep */
+    for(size_t i=0;i<count;i++)gc_index[i]->mark=0;
+    jmp_buf regs;
+    memset(&regs,0,sizeof regs); /* setjmp writes only part of jmp_buf; scanning an uninitialized tail would retain blocks via stale stack copies */
+    setjmp(regs);
+    gc_unpoison((uintptr_t)regs,(uintptr_t)regs+sizeof regs);
+    gc_scan_words((uintptr_t)regs&~(uintptr_t)(sizeof(uintptr_t)-1),
+                  ((uintptr_t)regs+sizeof regs)&~(uintptr_t)(sizeof(uintptr_t)-1));
+    gc_unpoison(scan_lo,scan_hi);
+    gc_scan_words(scan_lo,scan_hi);
+    while(gc_work_len){
+        gc_block *b=gc_work[--gc_work_len];
+        uintptr_t lo=gc_block_lo(b);
+        gc_scan_words(lo,lo+(b->size&~(sizeof(uintptr_t)-1)));
+    }
+    if(gc_mark_overflow){gc_index_teardown();gc_backoff();return 0;} /* incomplete marking: never sweep */
+    /* Sweep via the sorted index (sequential, address order) rather
+     * than chasing the registry list; marked blocks are relinked as
+     * the new registry in address order. */
+    uint64_t live=0;
+    size_t marked=0;
+    gc_block *new_head=NULL,**tail=&new_head;
+    for(size_t i=0;i<count;i++){
+        gc_block *b=gc_index[i];
+        if(b->mark){
+            live=live>UINT64_MAX-(uint64_t)b->size?UINT64_MAX:live+(uint64_t)b->size;
+            b->next=NULL;*tail=b;tail=&b->next;marked++;
+        }else if(b->pad){
+            gc_chunk *ch=(gc_chunk*)(uintptr_t)b->pad;
+            ch->dead++;
+            if((uint64_t)b->size<=GC_FREE_CAP-gc_free_bytes){
+                size_t bi=gc_bucket(b->size);
+                b->next=gc_free_buckets[bi];gc_free_buckets[bi]=b;
+                gc_free_bytes+=(uint64_t)b->size;
+            }else{
+                size_t bi=gc_bucket(b->size);
+                b->next=gc_overflow_buckets[bi];gc_overflow_buckets[bi]=b;
+                gc_overflow_bytes+=(uint64_t)b->size;
+            }
+        }else if((uint64_t)b->size<=GC_FREE_CAP-gc_free_bytes){
+            size_t bi=gc_bucket(b->size);
+            b->next=gc_free_buckets[bi];gc_free_buckets[bi]=b;
+            gc_free_bytes+=(uint64_t)b->size;
+        }else free(b);
+    }
+    gc_head=new_head;gc_registered=marked;
+    gc_index_teardown();
+    gc_live=live; /* invariant: sum of registered block capacities */
+    gc_since=0;gc_meta_fail_streak=0;gc_collections++;
+    gc_threshold=live<=GC_THRESHOLD_MIN/2?GC_THRESHOLD_MIN
+        :(live>GC_THRESHOLD_MAX/2?GC_THRESHOLD_MAX:live*2);
+    gc_release_dead_chunks();
+    return 1;
+}
+/* Head of the size-class free list (or overflow list) if it can serve
+ * n within the live-byte budget. Budget is checked against the actual
+ * capacity that will be registered (a reused block may be larger
+ * than n); a reuse candidate that would exceed the budget is ignored
+ * so a fresh n-byte block can still fit. */
+static gc_block *gc_reuse_peek(size_t n,int *from_overflow){
+    for(int list=0;list<2;list++){
+        gc_block *head=list?gc_overflow_buckets[gc_bucket(n)]
+                           :gc_free_buckets[gc_bucket(n)];
+        if(head&&head->size>=n&&head->size<=n+4096
+           &&gc_live<=OMNIX_HEAP_BUDGET
+           &&(uint64_t)head->size<=OMNIX_HEAP_BUDGET-gc_live){
+            *from_overflow=list;
+            return head;
+        }
+    }
+    *from_overflow=0;
+    return NULL;
+}
+static gc_block *gc_reuse_take(size_t n){
+    int from_overflow=0;
+    gc_block *b=gc_reuse_peek(n,&from_overflow);
+    if(!b)return NULL;
+    if(from_overflow){
+        gc_overflow_buckets[gc_bucket(n)]=b->next;
+        gc_overflow_bytes-=(uint64_t)b->size;
+    }else{
+        gc_free_buckets[gc_bucket(n)]=b->next;
+        gc_free_bytes-=(uint64_t)b->size;
+    }
+    if(b->pad)((gc_chunk*)(uintptr_t)b->pad)->dead--;
+    return b;
+}
+/* Carve a small block from the current chunk, starting a new chunk
+ * when it does not fit. NULL only if the chunk malloc fails. */
+static gc_block *gc_carve(size_t n){
+    size_t need=sizeof(gc_block)+n; /* both 16-multiples */
+    gc_chunk *ch=gc_chunk_cur;
+    if(!ch||ch->used+need>GC_CHUNK_BYTES){
+        ch=(gc_chunk*)malloc(GC_CHUNK_BYTES);
+        if(!ch)return NULL;
+        ch->next=gc_chunks;ch->used=sizeof(gc_chunk);
+        ch->carved=0;ch->dead=0;
+        gc_chunks=ch;gc_chunk_cur=ch;
+    }
+    gc_block *b=(gc_block*)((char*)ch+ch->used);
+    ch->used+=need;ch->carved++;
+    b->size=n;b->pad=(uint64_t)(uintptr_t)ch;
+    return b;
 }
 static void *omnix_alloc(size_t n,int64_t line,int64_t col){
     if(n==0)n=8;
-    if(n>SIZE_MAX-47) omnix_trap(5,line,col);
+    if(n>SIZE_MAX-15-sizeof(gc_block))omnix_trap(5,line,col);
     n=(n+15)&~(size_t)15;
     static int gc_atexit_done=0; if(!gc_atexit_done){gc_atexit_done=1;atexit(gc_free_all);}
-    if(gc_since>gc_threshold) gc_collect();
-    if(gc_live+n>OMNIX_HEAP_BUDGET){ gc_collect();
-        if(gc_live+n>OMNIX_HEAP_BUDGET) omnix_trap(5,line,col); }
+    if(gc_since>gc_threshold)gc_collect();
+    /* If an allocation still exceeds the budget after a collection
+     * attempt (including an aborted one), trap rather than sweeping
+     * blind. */
+    int from_overflow=0;
+    gc_block *reuse=gc_reuse_peek(n,&from_overflow);
+    size_t actual=reuse?reuse->size:n;
+    if(gc_live>OMNIX_HEAP_BUDGET||(uint64_t)actual>OMNIX_HEAP_BUDGET-gc_live){
+        gc_collect();
+        reuse=gc_reuse_peek(n,&from_overflow);
+        actual=reuse?reuse->size:n;
+        if(gc_live>OMNIX_HEAP_BUDGET||(uint64_t)actual>OMNIX_HEAP_BUDGET-gc_live)
+            omnix_trap(5,line,col);
+    }
     gc_block *b=NULL;
-    { size_t bi=gc_bucket(n);
-      gc_block *head=gc_free_buckets[bi];
-      if(head&&head->size>=n&&head->size<=n+4096){ b=head; gc_free_buckets[bi]=b->next; gc_free_bytes-=b->size; }
+    if(reuse)b=gc_reuse_take(n); /* peeked head; single-threaded, still there */
+    else if(n<=GC_SLAB_MAX)b=gc_carve(n);
+    if(!b&&n>GC_SLAB_MAX){
+        b=(gc_block*)malloc(sizeof(gc_block)+n);
+        if(b){b->size=n;b->pad=0;}
     }
-    if(!b){ b=(gc_block*)malloc(sizeof(gc_block)+n);
-        if(!b){ gc_collect(); b=(gc_block*)malloc(sizeof(gc_block)+n); }
-        if(!b) omnix_trap(5,line,col);
-        b->size=n;
+    if(!b){
+        /* Chunk/malloc failure: collect, retry reuse, then retry
+         * carving and a plain malloc (a 64 KiB chunk can fail where
+         * a small malloc succeeds), then trap. */
+        gc_collect();
+        b=gc_reuse_take(n);
+        if(!b&&n<=GC_SLAB_MAX)b=gc_carve(n);
+        if(!b){
+            b=(gc_block*)malloc(sizeof(gc_block)+n);
+            if(b){b->size=n;b->pad=0;}
+        }
     }
-    b->mark=1; /* newborn: never swept by a collection it triggers later in same expression without a root scan seeing it via caller frame */
-    b->next=gc_head; gc_head=b;
-    gc_since+=n; gc_live+=n;
+    if(!b)omnix_trap(5,line,col);
+    b->mark=1; /* newborn; the next collection clears and re-derives marks from roots */
+    b->next=gc_head;gc_head=b;gc_registered++;
+    gc_live+=(uint64_t)b->size; /* account capacity, not the request: sweep recomputes the same sum */
+    gc_since=gc_since>UINT64_MAX-(uint64_t)b->size?UINT64_MAX:gc_since+(uint64_t)b->size;
     return (void*)(b+1);
 }
 static omnix_string *str_new(const char *bytes,uint64_t len,int64_t line,int64_t col){
-    omnix_string *s=(omnix_string*)omnix_alloc(sizeof(uint64_t)+(size_t)len,line,col);
+    omnix_string *s=(omnix_string*)omnix_alloc(omnix_checked_bytes(len,1,sizeof(uint64_t),line,col),line,col);
     s->len=len; if(len)memcpy(s->bytes,bytes,(size_t)len); return s;
 }
 static int g_argc=0; static char **g_argv=NULL;
@@ -167,15 +592,28 @@ void omnix_init_args(int argc,char **argv){
 #if defined(__linux__)
     { pthread_attr_t at; void*addr=NULL; size_t sz=0;
       if(pthread_getattr_np(pthread_self(),&at)==0){
-        if(pthread_attr_getstack(&at,&addr,&sz)==0&&addr) gc_stack_base=(char*)addr+sz;
+        if(pthread_attr_getstack(&at,&addr,&sz)==0&&addr&&sz){
+            gc_stack_limit=addr;gc_stack_base=(char*)addr+sz;
+        }
         pthread_attr_destroy(&at); } }
 #elif defined(__APPLE__)
-    gc_stack_base=pthread_get_stackaddr_np(pthread_self());
+    { void *base=pthread_get_stackaddr_np(pthread_self());
+      size_t sz=pthread_get_stacksize_np(pthread_self());
+      if(base&&sz){gc_stack_base=base;gc_stack_limit=(char*)base-sz;} }
 #elif defined(_WIN32)
-    { MEMORY_BASIC_INFORMATION mbi; char probe=0;
-      if(VirtualQuery(&probe,&mbi,sizeof mbi)) gc_stack_base=(char*)mbi.BaseAddress+mbi.RegionSize; }
+    { ULONG_PTR lo=0,hi=0; GetCurrentThreadStackLimits(&lo,&hi);
+      if(lo&&hi&&hi>lo){gc_stack_limit=(void*)(uintptr_t)lo;gc_stack_base=(void*)(uintptr_t)hi;} }
 #endif
-    if(!gc_stack_base){ volatile char probe=0; gc_stack_base=(void*)((char*)&probe+1048576); }
+    /* No guessed fallback: if bounds are unknown, gc_collect aborts
+     * fail-closed (and the budget traps) rather than scanning or
+     * sweeping blind. gc_stack_bounds re-queries on Windows/macOS.
+     * Cap the scan at argv when it lies inside the stack: every root
+     * frame is below argv, and the argv/env/auxv words above main
+     * would otherwise retain blocks by coincidence. */
+    if(argv&&gc_stack_limit&&gc_stack_base
+       &&(uintptr_t)argv>(uintptr_t)gc_stack_limit
+       &&(uintptr_t)argv<(uintptr_t)gc_stack_base)
+        gc_stack_scan_hi=(void*)argv;
 #ifdef _WIN32
     _setmode(_fileno(stdout),_O_BINARY); _setmode(_fileno(stderr),_O_BINARY);
 #endif
@@ -243,24 +681,28 @@ omnix_string *omnix_string_concat(const omnix_string *a,const omnix_string *b,in
      * pointer ABI and is deferred - see G4 perf report). */
     if(a->len==0)return (omnix_string*)b;
     if(b->len==0)return (omnix_string*)a;
+    if(a->len>UINT64_MAX-b->len)omnix_trap(3,line,col);
     uint64_t total=a->len+b->len;
     if(limit>=0&&total>(uint64_t)limit)omnix_trap(3,line,col);
-    omnix_string *out=(omnix_string*)omnix_alloc(sizeof(uint64_t)+(size_t)total,line,col);
+    omnix_string *out=(omnix_string*)omnix_alloc(omnix_checked_bytes(total,1,sizeof(uint64_t),line,col),line,col);
     out->len=total;
-    if(a->len)memcpy(out->bytes,a->bytes,(size_t)a->len);
-    if(b->len)memcpy(out->bytes+a->len,b->bytes,(size_t)b->len);
+    if(total<=32){uint64_t o=0;for(uint64_t i=0;i<a->len;i++)out->bytes[o++]=a->bytes[i];for(uint64_t i=0;i<b->len;i++)out->bytes[o++]=b->bytes[i];}
+    else{if(a->len)memcpy(out->bytes,a->bytes,(size_t)a->len);
+    if(b->len)memcpy(out->bytes+a->len,b->bytes,(size_t)b->len);}
     return out;
 }
 int8_t omnix_string_eq(const omnix_string *a,const omnix_string *b){
     if(a==b)return 1;
     if(a->len!=b->len)return 0;
     if(a->len==0)return 1;
-    return memcmp(a->bytes,b->bytes,(size_t)a->len)==0?1:0;
+    if(a->len>=8){uint64_t x,y,x2,y2;memcpy(&x,a->bytes,8);memcpy(&y,b->bytes,8);memcpy(&x2,a->bytes+a->len-8,8);memcpy(&y2,b->bytes+b->len-8,8);if(x!=y||x2!=y2)return 0;if(a->len<=16)return 1;return memcmp(a->bytes+8,b->bytes+8,(size_t)a->len-16)==0?1:0;}
+    for(uint64_t i=0;i<a->len;i++)if(a->bytes[i]!=b->bytes[i])return 0;
+    return 1;
 }
 /* ---- G4 builtins: uint64_t omnix_b_<name>(args..., line, col) ---- */
 #define B(name) uint64_t omnix_b_##name
 static omnix_list *list_impl_new(uint64_t cap,int64_t line,int64_t col){
-    omnix_list *l=(omnix_list*)omnix_alloc(sizeof(omnix_list)+cap*sizeof(uint64_t),line,col);
+    omnix_list *l=(omnix_list*)omnix_alloc(omnix_checked_bytes(cap,sizeof(uint64_t),sizeof(omnix_list),line,col),line,col);
     l->len=0;l->cap=cap;return l;
 }
 static uint64_t list_new(uint64_t cap,int64_t line,int64_t col){
@@ -271,7 +713,7 @@ static uint64_t list_new(uint64_t cap,int64_t line,int64_t col){
 static void list_grow(uint64_t lv,int64_t line,int64_t col){
     omnix_cell *c=(omnix_cell*)(uintptr_t)lv; omnix_list *l=(omnix_list*)c->impl;
     if(l->len<l->cap)return;
-    uint64_t nc=l->cap?l->cap*2:8;
+    uint64_t nc=l->cap?omnix_checked_double_u64(l->cap,line,col):8;
     omnix_list *n=list_impl_new(nc,line,col);
     n->len=l->len; memcpy(n->elems,l->elems,l->len*sizeof(uint64_t));
     c->impl=n; /* old block stays in arena until exit; aliases see new impl */
@@ -282,7 +724,9 @@ B(list_string)(int64_t line,int64_t col){return omnix_b_list_int(line,col);}
 B(list_float)(int64_t line,int64_t col){return omnix_b_list_int(line,col);}
 B(list_bool)(int64_t line,int64_t col){return omnix_b_list_int(line,col);}
 static uint64_t list_push(uint64_t lv,uint64_t v,int64_t line,int64_t col){
-    list_grow(lv,line,col); omnix_list *l=L(lv);
+    omnix_list *l=L(lv);
+    if(l->len<l->cap){l->elems[l->len++]=v;return 0;}
+    list_grow(lv,line,col); l=L(lv);
     l->elems[l->len++]=v; return 0;
 }
 static uint64_t list_snapshot(uint64_t lv,int64_t line,int64_t col){
@@ -351,8 +795,33 @@ static int cmp_str(const void*a,const void*b){
     uint64_t n=x->len<y->len?x->len:y->len; int c=n?memcmp(x->bytes,y->bytes,(size_t)n):0;
     if(c)return c; return (x->len>y->len)-(x->len<y->len);
 }
+
+/* LSD radix sort (4x16-bit) for int lists: no comparator callbacks.
+ * Aux buffer is plain malloc (not GC-registered, freed before return);
+ * on allocation failure fall back to qsort, so sort never traps where
+ * it did not before. Sign bit flipped in the top pass for signed order. */
+static void sort_int_radix(uint64_t *a,uint64_t n){
+    uint64_t *buf=(uint64_t*)malloc((size_t)n*sizeof(uint64_t)+65536*sizeof(uint32_t));
+    if(!buf){qsort(a,(size_t)n,sizeof(uint64_t),cmp_i64);return;}
+    uint32_t *cnt=(uint32_t*)(buf+n);
+    uint64_t *src=a,*dst=buf;
+    for(int pass=0;pass<4;pass++){
+        memset(cnt,0,65536*sizeof(uint32_t));
+        int shift=pass*16;
+        /* top pass flips the sign bit so signed order = unsigned order */
+        uint64_t flip=pass==3?0x8000:0;
+        for(uint64_t i=0;i<n;i++)cnt[((src[i]>>shift)^flip)&0xFFFF]++;
+        uint64_t sum=0;
+        for(int i=0;i<65536;i++){uint64_t c=cnt[i];cnt[i]=(uint32_t)sum;sum+=c;}
+        for(uint64_t i=0;i<n;i++){uint64_t k=src[i];dst[cnt[((k>>shift)^flip)&0xFFFF]++]=k;}
+        uint64_t *t=src;src=dst;dst=t;
+    }
+    /* 4 passes: result back in a */
+    free(buf);
+}
 B(sort_int)(uint64_t lv,int64_t line,int64_t col){(void)line;(void)col;omnix_list*l=L(lv);
-    if(l->len>1)qsort(l->elems,(size_t)l->len,sizeof(uint64_t),cmp_i64);return 0;}
+    if(l->len>64&&l->len<=0xFFFFFFFFULL&&l->len<=(uint64_t)(SIZE_MAX/16))sort_int_radix(l->elems,l->len);
+    else if(l->len>1)qsort(l->elems,(size_t)l->len,sizeof(uint64_t),cmp_i64);return 0;}
 B(sort_string)(uint64_t lv,int64_t line,int64_t col){(void)line;(void)col;omnix_list*l=L(lv);
     if(l->len>1)qsort(l->elems,(size_t)l->len,sizeof(uint64_t),cmp_str);return 0;}
 B(contains_int)(uint64_t lv,uint64_t v,int64_t line,int64_t col){(void)line;(void)col;omnix_list*l=L(lv);
@@ -385,8 +854,9 @@ static uint64_t map_hash(const omnix_string*k){
     h^=h>>32; return h;
 }
 static void map_reindex(omnix_map*m,uint64_t slot_cap,int64_t line,int64_t col){
-    uint64_t*slots=(uint64_t*)omnix_alloc(slot_cap*sizeof(uint64_t),line,col);
-    memset(slots,0,slot_cap*sizeof(uint64_t));
+    size_t slot_bytes=omnix_checked_bytes(slot_cap,sizeof(uint64_t),0,line,col);
+    uint64_t*slots=(uint64_t*)omnix_alloc(slot_bytes,line,col);
+    memset(slots,0,slot_bytes);
     for(uint64_t i=0;i<m->len;i++){
         uint64_t pos=map_hash(m->entries[i].key)&(slot_cap-1);
         while(slots[pos])pos=(pos+1)&(slot_cap-1);
@@ -395,7 +865,7 @@ static void map_reindex(omnix_map*m,uint64_t slot_cap,int64_t line,int64_t col){
     m->slots=slots;m->slot_cap=slot_cap;
 }
 static omnix_map *map_new(int64_t line,int64_t col){
-    omnix_map*m=(omnix_map*)omnix_alloc(sizeof(omnix_map)+8*sizeof(omnix_entry),line,col);
+    omnix_map*m=(omnix_map*)omnix_alloc(omnix_checked_bytes(8,sizeof(omnix_entry),sizeof(omnix_map),line,col),line,col);
     m->len=0;m->cap=8;m->slots=NULL;m->slot_cap=0;map_reindex(m,16,line,col);return m;
 }
 static uint64_t map_cell_new(int64_t line,int64_t col){
@@ -419,10 +889,10 @@ static uint64_t map_put(uint64_t mv,uint64_t kv,uint64_t v,uint64_t kind,int64_t
     omnix_string*k=(omnix_string*)(uintptr_t)kv;
     int64_t i=map_find(m,k);
     if(i>=0){uint64_t old=m->entries[i].val;m->entries[i].val=v;return some_of(old,kind,line,col);}
-    if((m->len+1)*10>=m->slot_cap*7)map_reindex(m,m->slot_cap?m->slot_cap*2:16,line,col);
+    if(omnix_checked_mul_u64(omnix_checked_add_u64(m->len,1,line,col),10,line,col)>=omnix_checked_mul_u64(m->slot_cap,7,line,col))map_reindex(m,m->slot_cap?omnix_checked_double_u64(m->slot_cap,line,col):16,line,col);
     if(m->len==m->cap){
-        uint64_t nc=m->cap?m->cap*2:8;
-        omnix_map*n=(omnix_map*)omnix_alloc(sizeof(omnix_map)+nc*sizeof(omnix_entry),line,col);
+        uint64_t nc=m->cap?omnix_checked_double_u64(m->cap,line,col):8;
+        omnix_map*n=(omnix_map*)omnix_alloc(omnix_checked_bytes(nc,sizeof(omnix_entry),sizeof(omnix_map),line,col),line,col);
         n->len=m->len;n->cap=nc;n->slots=m->slots;n->slot_cap=m->slot_cap;memcpy(n->entries,m->entries,m->len*sizeof(omnix_entry));
         c->impl=n;m=n;
     }
@@ -450,7 +920,7 @@ static uint64_t map_remove(uint64_t mv,uint64_t kv,uint64_t kind,int64_t line,in
     m->len--;
     /* Reindex in place reusing the slot array: allocating a fresh index
      * per remove retained slot_cap*8 bytes per call in the arena. */
-    memset(m->slots,0,m->slot_cap*sizeof(uint64_t));
+    memset(m->slots,0,omnix_checked_bytes(m->slot_cap,sizeof(uint64_t),0,line,col));
     for(uint64_t j=0;j<m->len;j++){uint64_t pos=map_hash(m->entries[j].key)&(m->slot_cap-1);
         while(m->slots[pos])pos=(pos+1)&(m->slot_cap-1);m->slots[pos]=j+1;}
     return some_of(v,kind,line,col);
@@ -517,8 +987,13 @@ B(str_split)(uint64_t sv,uint64_t sepv,int64_t line,int64_t col){
 B(str_join)(uint64_t lv,uint64_t sepv,int64_t line,int64_t col){
     omnix_list*l=L(lv);omnix_string*sep=(omnix_string*)(uintptr_t)sepv;
     uint64_t total=0;
-    for(uint64_t i=0;i<l->len;i++){total+=((omnix_string*)(uintptr_t)l->elems[i])->len;if(i)total+=sep->len;}
-    omnix_string*out=(omnix_string*)omnix_alloc(sizeof(uint64_t)+(size_t)total,line,col);
+    for(uint64_t i=0;i<l->len;i++){
+        uint64_t part=((omnix_string*)(uintptr_t)l->elems[i])->len;
+        if(total>UINT64_MAX-part)omnix_trap(3,line,col);
+        total+=part;
+        if(i){if(total>UINT64_MAX-sep->len)omnix_trap(3,line,col);total+=sep->len;}
+    }
+    omnix_string*out=(omnix_string*)omnix_alloc(omnix_checked_bytes(total,1,sizeof(uint64_t),line,col),line,col);
     out->len=total;uint64_t o=0;
     for(uint64_t i=0;i<l->len;i++){
         if(i){memcpy(out->bytes+o,sep->bytes,(size_t)sep->len);o+=sep->len;}
@@ -568,12 +1043,26 @@ B(str_cmp)(uint64_t av,uint64_t bv,int64_t line,int64_t col){(void)line;(void)co
     return (uint64_t)(int64_t)((a->len>b->len)-(a->len<b->len));}
 static uint64_t str_from_c(const char*s,int64_t line,int64_t col){
     return (uint64_t)(uintptr_t)str_new(s,strlen(s),line,col);}
-B(int_to_string)(uint64_t v,int64_t line,int64_t col){char b[32];snprintf(b,sizeof b,"%lld",(long long)(int64_t)v);return str_from_c(b,line,col);}
-B(uint_to_string)(uint64_t v,int64_t line,int64_t col){char b[32];snprintf(b,sizeof b,"%llu",(unsigned long long)v);return str_from_c(b,line,col);}
+
+static uint64_t fmt_i64(char *b,int64_t v){
+    char tmp[20];int i=0;uint64_t u=v<0?(uint64_t)(-(v+1))+1:(uint64_t)v;
+    do{tmp[i++]=(char)('0'+(int)(u%10));u/=10;}while(u);
+    uint64_t n=0;if(v<0)b[n++]='-';
+    while(i)b[n++]=tmp[--i];
+    return n;
+}
+static uint64_t fmt_u64(char *b,uint64_t u){
+    char tmp[20];int i=0;
+    do{tmp[i++]=(char)('0'+(int)(u%10));u/=10;}while(u);
+    uint64_t n=0;while(i)b[n++]=tmp[--i];
+    return n;
+}
+B(int_to_string)(uint64_t v,int64_t line,int64_t col){char b[32];uint64_t n=fmt_i64(b,(int64_t)v);return (uint64_t)(uintptr_t)str_new(b,n,line,col);}
+B(uint_to_string)(uint64_t v,int64_t line,int64_t col){char b[32];uint64_t n=fmt_u64(b,v);return (uint64_t)(uintptr_t)str_new(b,n,line,col);}
 B(float_to_string)(uint64_t v,int64_t line,int64_t col){char b[512];fmt_float(bits_f64(v),b,sizeof b);return str_from_c(b,line,col);}
 B(bool_to_string)(uint64_t v,int64_t line,int64_t col){return str_from_c(v?"true":"false",line,col);}
 static char *str_to_c(const omnix_string*s,int64_t line,int64_t col){
-    char*b=(char*)omnix_alloc((size_t)s->len+1,line,col);
+    char*b=(char*)omnix_alloc(omnix_checked_bytes(s->len,1,1,line,col),line,col);
     memcpy(b,s->bytes,(size_t)s->len);b[s->len]='\0';return b;
 }
 B(string_to_int)(uint64_t sv,int64_t line,int64_t col){
@@ -622,7 +1111,7 @@ B(read_line)(int64_t line,int64_t col){
     size_t cap=256,len=0;char*buf=(char*)omnix_alloc(cap,line,col);int c;
     int any=0;
     while((c=getchar())!=EOF){any=1;if(c=='\n')break;
-        if(len+1>=cap){char*nb=(char*)omnix_alloc(cap*2,line,col);memcpy(nb,buf,len);buf=nb;cap*=2;}
+        if(len+1>=cap){if(cap>SIZE_MAX/2)omnix_trap(5,line,col);char*nb=(char*)omnix_alloc(cap*2,line,col);memcpy(nb,buf,len);buf=nb;cap*=2;}
         buf[len++]=(char)c;}
     if(!any&&len==0)return none_of(K_STRING,line,col);
     if(len&&buf[len-1]=='\r')len--;
@@ -651,7 +1140,7 @@ B(read_file)(uint64_t pv,int64_t line,int64_t col){
         return result_err(msg,K_STRING,line,col);}
     size_t cap=8192,len=0;char*buf=(char*)omnix_alloc(cap,line,col);size_t r;
     while((r=fread(buf+len,1,cap-len,f))>0){len+=r;
-        if(len==cap){char*nb=(char*)omnix_alloc(cap*2,line,col);memcpy(nb,buf,len);buf=nb;cap*=2;}}
+        if(len==cap){if(cap>SIZE_MAX/2)omnix_trap(5,line,col);char*nb=(char*)omnix_alloc(cap*2,line,col);memcpy(nb,buf,len);buf=nb;cap*=2;}}
     int read_bad=ferror(f);
     fclose(f);
     if(read_bad){char msg[512];snprintf(msg,sizeof msg,"cannot read %s: No such file or directory",path);
@@ -693,8 +1182,9 @@ uint64_t omnix_tagged_err(uint64_t tv,int64_t line,int64_t col){
     if(t->tag)omnix_trap(4,line,col);return t->payload;}
 /* Records/enums generic helpers for codegen. */
 uint64_t omnix_record_make(uint64_t n,int64_t line,int64_t col){
-    omnix_record*r=(omnix_record*)omnix_alloc(sizeof(uint64_t)+2*n*sizeof(uint64_t),line,col);
-    r->n=n;memset(r->fields,0,2*n*sizeof(uint64_t));
+    size_t bytes=omnix_checked_bytes(n,2*sizeof(uint64_t),sizeof(uint64_t),line,col);
+    omnix_record*r=(omnix_record*)omnix_alloc(bytes,line,col);
+    r->n=n;memset(r->fields,0,bytes-sizeof(uint64_t));
     return (uint64_t)(uintptr_t)r;}
 void omnix_record_set(uint64_t rv,uint64_t idx,uint64_t v,uint64_t kind){
     omnix_record*r=(omnix_record*)(uintptr_t)rv;r->fields[idx]=v;r->fields[r->n+idx]=kind;}

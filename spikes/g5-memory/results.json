@@ -1,0 +1,423 @@
+{
+  "environment": {
+    "platform": "Linux-7.0.0-58-generic-x86_64-with-glibc2.39",
+    "machine": "x86_64",
+    "note": "hand-specialised C upper bounds; compiler analysis not implemented; current replica scans explicit roots (favours current); median of 5, fresh process each"
+  },
+  "rows": [
+    {
+      "workload": "churn",
+      "strategy": "current",
+      "n": 2000000,
+      "ms_median": 142.29,
+      "ms_runs": [
+        162.62,
+        142.29,
+        170.4,
+        140.74,
+        136.41
+      ],
+      "peak_rss_mib": 73.6,
+      "allocs": 2000000,
+      "collections": 4,
+      "leaked_bytes": 0,
+      "checksum": 28000012017792
+    },
+    {
+      "workload": "churn",
+      "strategy": "stack",
+      "n": 2000000,
+      "ms_median": 2.49,
+      "ms_runs": [
+        2.43,
+        2.55,
+        2.48,
+        2.49,
+        2.5
+      ],
+      "peak_rss_mib": 1.6,
+      "allocs": 2000000,
+      "collections": 0,
+      "leaked_bytes": 0,
+      "checksum": 28000012017792
+    },
+    {
+      "workload": "churn",
+      "strategy": "owned",
+      "n": 2000000,
+      "ms_median": 28.4,
+      "ms_runs": [
+        24.0,
+        24.57,
+        28.4,
+        28.6,
+        40.33
+      ],
+      "peak_rss_mib": 1.6,
+      "allocs": 2000000,
+      "collections": 0,
+      "leaked_bytes": 0,
+      "checksum": 28000012017792
+    },
+    {
+      "workload": "churn",
+      "strategy": "region",
+      "n": 2000000,
+      "ms_median": 12.08,
+      "ms_runs": [
+        21.05,
+        12.08,
+        12.7,
+        9.3,
+        8.17
+      ],
+      "peak_rss_mib": 1.7,
+      "allocs": 2000000,
+      "collections": 0,
+      "leaked_bytes": 0,
+      "checksum": 28000012017792
+    },
+    {
+      "workload": "churn",
+      "strategy": "rc",
+      "n": 2000000,
+      "ms_median": 34.9,
+      "ms_runs": [
+        27.87,
+        34.9,
+        35.99,
+        38.48,
+        29.68
+      ],
+      "peak_rss_mib": 1.6,
+      "allocs": 2000000,
+      "collections": 0,
+      "leaked_bytes": 0,
+      "checksum": 28000012017792
+    },
+    {
+      "workload": "tree",
+      "strategy": "current",
+      "n": 200000,
+      "ms_median": 287.0,
+      "ms_runs": [
+        300.09,
+        287.0,
+        298.37,
+        273.73,
+        267.4
+      ],
+      "peak_rss_mib": 73.6,
+      "allocs": 4000000,
+      "collections": 8,
+      "leaked_bytes": 0,
+      "checksum": 131358580
+    },
+    {
+      "workload": "tree",
+      "strategy": "owned",
+      "n": 200000,
+      "ms_median": 213.78,
+      "ms_runs": [
+        223.98,
+        206.6,
+        210.6,
+        213.78,
+        225.75
+      ],
+      "peak_rss_mib": 16.9,
+      "allocs": 4000000,
+      "collections": 0,
+      "leaked_bytes": 0,
+      "checksum": 131358580
+    },
+    {
+      "workload": "tree",
+      "strategy": "region",
+      "n": 200000,
+      "ms_median": 49.89,
+      "ms_runs": [
+        49.38,
+        49.89,
+        52.21,
+        50.51,
+        49.2
+      ],
+      "peak_rss_mib": 13.8,
+      "allocs": 4000000,
+      "collections": 0,
+      "leaked_bytes": 0,
+      "checksum": 131358580
+    },
+    {
+      "workload": "request",
+      "strategy": "current",
+      "n": 20000,
+      "ms_median": 200.25,
+      "ms_runs": [
+        194.61,
+        191.32,
+        200.25,
+        211.25,
+        203.78
+      ],
+      "peak_rss_mib": 73.7,
+      "allocs": 4000000,
+      "collections": 8,
+      "leaked_bytes": 0,
+      "checksum": 609836249600
+    },
+    {
+      "workload": "request",
+      "strategy": "region",
+      "n": 20000,
+      "ms_median": 15.18,
+      "ms_runs": [
+        15.07,
+        15.42,
+        14.97,
+        17.22,
+        15.18
+      ],
+      "peak_rss_mib": 1.6,
+      "allocs": 4000000,
+      "collections": 0,
+      "leaked_bytes": 0,
+      "checksum": 609836249600
+    },
+    {
+      "workload": "request",
+      "strategy": "owned",
+      "n": 20000,
+      "ms_median": 72.94,
+      "ms_runs": [
+        72.94,
+        72.31,
+        72.85,
+        73.11,
+        73.7
+      ],
+      "peak_rss_mib": 1.7,
+      "allocs": 4000000,
+      "collections": 0,
+      "leaked_bytes": 0,
+      "checksum": 609836249600
+    },
+    {
+      "workload": "request",
+      "strategy": "rc",
+      "n": 20000,
+      "ms_median": 79.76,
+      "ms_runs": [
+        79.08,
+        79.76,
+        83.07,
+        79.01,
+        81.29
+      ],
+      "peak_rss_mib": 1.6,
+      "allocs": 4000000,
+      "collections": 0,
+      "leaked_bytes": 0,
+      "checksum": 609836249600
+    },
+    {
+      "workload": "share",
+      "strategy": "current",
+      "n": 5000000,
+      "ms_median": 2.72,
+      "ms_runs": [
+        2.66,
+        2.73,
+        2.96,
+        2.71,
+        2.72
+      ],
+      "peak_rss_mib": 1.6,
+      "allocs": 1,
+      "collections": 0,
+      "leaked_bytes": 0,
+      "checksum": 35000000
+    },
+    {
+      "workload": "share",
+      "strategy": "rc",
+      "n": 5000000,
+      "ms_median": 24.33,
+      "ms_runs": [
+        26.77,
+        24.33,
+        34.26,
+        22.2,
+        22.0
+      ],
+      "peak_rss_mib": 1.6,
+      "allocs": 1,
+      "collections": 0,
+      "leaked_bytes": 0,
+      "checksum": 35000000
+    },
+    {
+      "workload": "share",
+      "strategy": "arc",
+      "n": 5000000,
+      "ms_median": 108.17,
+      "ms_runs": [
+        107.03,
+        108.17,
+        106.37,
+        124.46,
+        108.8
+      ],
+      "peak_rss_mib": 1.6,
+      "allocs": 1,
+      "collections": 0,
+      "leaked_bytes": 0,
+      "checksum": 35000000
+    },
+    {
+      "workload": "share",
+      "strategy": "clone",
+      "n": 5000000,
+      "ms_median": 57.92,
+      "ms_runs": [
+        59.23,
+        64.48,
+        57.58,
+        57.92,
+        57.42
+      ],
+      "peak_rss_mib": 1.6,
+      "allocs": 5000000,
+      "collections": 0,
+      "leaked_bytes": 0,
+      "checksum": 35000000
+    },
+    {
+      "workload": "cycle",
+      "strategy": "current",
+      "n": 20000,
+      "ms_median": 13.13,
+      "ms_runs": [
+        13.13,
+        13.06,
+        13.37,
+        12.96,
+        13.4
+      ],
+      "peak_rss_mib": 6.9,
+      "allocs": 400000,
+      "collections": 10,
+      "leaked_bytes": 0,
+      "checksum": 3999800000
+    },
+    {
+      "workload": "cycle",
+      "strategy": "rc",
+      "n": 20000,
+      "ms_median": 28.68,
+      "ms_runs": [
+        28.83,
+        28.3,
+        27.1,
+        28.68,
+        31.87
+      ],
+      "peak_rss_mib": 38.2,
+      "allocs": 400000,
+      "collections": 0,
+      "leaked_bytes": 32000000,
+      "checksum": 3999800000
+    },
+    {
+      "workload": "cycle",
+      "strategy": "selgc",
+      "n": 20000,
+      "ms_median": 14.9,
+      "ms_runs": [
+        46.53,
+        29.88,
+        14.9,
+        14.89,
+        14.83
+      ],
+      "peak_rss_mib": 5.3,
+      "allocs": 400000,
+      "collections": 10,
+      "leaked_bytes": 0,
+      "checksum": 3999800000
+    },
+    {
+      "workload": "cycle",
+      "strategy": "region",
+      "n": 20000,
+      "ms_median": 3.0,
+      "ms_runs": [
+        3.0,
+        3.46,
+        2.96,
+        3.19,
+        2.98
+      ],
+      "peak_rss_mib": 4.0,
+      "allocs": 400000,
+      "collections": 0,
+      "leaked_bytes": 0,
+      "checksum": 3999800000
+    },
+    {
+      "workload": "live",
+      "strategy": "current",
+      "n": 2000000,
+      "ms_median": 326.25,
+      "ms_runs": [
+        384.94,
+        321.97,
+        314.57,
+        326.25,
+        347.65
+      ],
+      "peak_rss_mib": 98.1,
+      "allocs": 2200000,
+      "collections": 4,
+      "leaked_bytes": 0,
+      "checksum": 28000012217791
+    },
+    {
+      "workload": "live",
+      "strategy": "hybrid",
+      "n": 2000000,
+      "ms_median": 17.18,
+      "ms_runs": [
+        17.14,
+        17.18,
+        16.83,
+        17.59,
+        17.56
+      ],
+      "peak_rss_mib": 18.4,
+      "allocs": 200000,
+      "collections": 0,
+      "leaked_bytes": 0,
+      "checksum": 28000012217791
+    },
+    {
+      "workload": "live",
+      "strategy": "region",
+      "n": 2000000,
+      "ms_median": 11.41,
+      "ms_runs": [
+        10.77,
+        10.67,
+        12.26,
+        11.41,
+        11.47
+      ],
+      "peak_rss_mib": 15.3,
+      "allocs": 200000,
+      "collections": 0,
+      "leaked_bytes": 0,
+      "checksum": 28000012217791
+    }
+  ]
+}

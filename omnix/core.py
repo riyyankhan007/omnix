@@ -705,6 +705,19 @@ def checked(v,t):
     return v
 
 class Runtime:
+    # Execution-step semantics (QA-D10, docs/G4-D10.md): one step is
+    # charged, before the charged action, for (a) entry into a user
+    # function call including main (call-depth check first), (b) each
+    # while-condition evaluation including the final false one, and
+    # (c) each for-iteration test: one per element begun plus one final
+    # exhaustion test when the loop completes without break/return.
+    # Statements, expressions, builtins and print charge nothing. The
+    # Rust MIR interpreter charges the identical events (call entry and
+    # loop-header entry), so stdout before an OMX-LIMIT-007 trap is
+    # identical in both engines for every budget. This bounds total
+    # work by O(steps x program size): straight-line code is bounded by
+    # source size, and every repetition passes a charged loop test or
+    # call. It is a development safeguard, not a sandbox.
     def __init__(self, funcs, emit=print, steps=1_000_000, limits=None, structs=None, enums=None, args=None):
         if isinstance(steps,bool) or not isinstance(steps,int) or steps<=0: raise OmnixError('steps must be a positive integer', code='OMX-LIMIT-000')
         self.funcs=funcs; self.emit=emit; self.steps=steps; self.depth=0; self.limits=limits or Limits()
@@ -717,6 +730,7 @@ class Runtime:
             v=args[0]; self.emit(display(v)); return None
         f=self.funcs[name]; _,params,_,body=f.args
         if self.depth>=64: t.fail("call depth limit exceeded", code="OMX-LIMIT-007")
+        self.tick(t)
         self.depth+=1
         try:
             self.block(body,[{p[0].value:v for p,v in zip(params,args)}],False)
@@ -725,24 +739,28 @@ class Runtime:
     def block(self,body,scopes,nested=True):
         if nested: scopes=scopes+[{}]
         for s in body:
-            self.tick(s.token); a=s.args
+            a=s.args
             if s.kind=="bind": scopes[-1][a[0].value]=self.expr(a[2],scopes)
             elif s.kind=="assign": lookup(scopes,a[0].value,a[0])[a[0].value]=self.expr(a[1],scopes)
             elif s.kind=="return": raise Returned(self.expr(a[0],scopes) if a[0] else None)
             elif s.kind=="if": self.block(a[1] if self.expr(a[0],scopes) else a[2],scopes)
             elif s.kind=="while":
-                while self.expr(a[0],scopes):
+                while True:
+                    self.tick(s.token)
+                    if not self.expr(a[0],scopes): break
                     try: self.block(a[1],scopes)
                     except ContinueLoop: continue
                     except BreakLoop: break
             elif s.kind=="for":
-                name,it,body=a
+                name,it,body=a; broke=False
                 for v in list(self.expr(it,scopes)):
+                    self.tick(s.token)
                     scopes.append({name.value:v})
                     try: self.block(body,scopes,nested=False)
                     except ContinueLoop: pass
-                    except BreakLoop: scopes.pop(); break
+                    except BreakLoop: broke=True; scopes.pop(); break
                     scopes.pop()
+                if not broke: self.tick(s.token)
             elif s.kind=="match":
                 scrut,arms=a; v=self.expr(scrut,scopes)
                 for pat,body in arms:
@@ -885,7 +903,7 @@ class Runtime:
         if name=="file_exists": return False if "\x00" in a[0] else os.path.exists(a[0])
         t.fail(f"unknown builtin {name}",code="OMX-RUNTIME-003")
     def expr(self,e,scopes):
-        t=e.token; self.tick(t); a=e.args
+        t=e.token; a=e.args
         if e.kind=="literal": return ("__uint__",a[0]) if a[1]=="UInt" else a[0]
         if e.kind=="name":
             if a[0]=="None": return ("None",)
