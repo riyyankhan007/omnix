@@ -1,0 +1,162 @@
+# expected | invariant | IR
+OK|empty function owns nothing|ok
+UNINIT|scalar read requires initialization|read z;ok
+UNINIT|whole read needs second field|init x.a;read x;ok
+UNINIT|whole read needs first field|init x.b;read x;ok
+OK|split construction completes pair|init x.a;init x.b;read x;drop x;ok
+OVERWRITE|whole initialization cannot discard field|init x.a;init x;ok
+OVERWRITE|field initialization cannot replace owner|init x;init x.b;ok
+OVERWRITE|allocation cannot replace scalar|init z;init z;ok
+OK|mutation preserves live owner|init z;write z;drop z;ok
+UNINIT|write is not construction|write x.a;ok
+LEAK|exit must consume resource|init z;ok
+LEAK|partial initialization still needs cleanup|init x.b;ok
+OK|error may exit empty|err
+LEAK|error cannot abandon owner|init x;err
+OK|error cleanup may be fieldwise|init x;drop x.a;drop x.b;err
+UNINIT|double drop scalar|init z;drop z;drop z;ok
+UNINIT|parent drop invalidates field|init x;drop x;drop x.a;ok
+UNINIT|field drop prevents parent drop|init x;drop x.b;drop x;ok
+UNINIT|read after free|init z;drop z;read z;ok
+UNINIT|borrow after free|init z;drop z;share a z;ok
+OK|recycled place owns fresh generation|init z;drop z;init z;drop z;ok
+OK|copyable primitive has implicit trivial cleanup|init v;ok
+OK|copy leaves source readable|init v;copy v w;read v;read w;ok
+OK|copy independent after source destruction|init v;copy v w;drop v;read w;ok
+NONCOPY|scalar resource cannot duplicate|init z;copy z x.a;ok
+NONCOPY|pair cannot duplicate|init x;copy x y;ok
+TYPE|pair cannot move to scalar|init x;move x z;ok
+TYPE|thread local type cannot become ordinary|init t;move t z;ok
+TYPE|copy must preserve type|init v;copy v z;ok
+OVERWRITE|move destination must be vacant|init x;init y.b;move x y;ok
+OVERWRITE|self move rejected|init z;move z z;ok
+OVERWRITE|copy cannot replace live primitive|init v;init w;copy v w;ok
+UNINIT|move needs initialized source|move x y;ok
+UNINIT|moved pair inaccessible|init x;move x y;read x;ok
+UNINIT|moved field inaccessible|init x;move x.a z;read x.a;ok
+UNINIT|cannot move incomplete pair|init x;move x.b z;move x y;ok
+UNINIT|cannot destroy moved source|init x;move x y;drop x;ok
+OK|round trip move preserves obligation|init x;move x y;move y x;drop x;ok
+OK|sibling survives partial move|init x;move x.a z;read x.b;drop x.b;drop z;ok
+OK|reinitialize partial hole|init x;move x.b z;init x.b;drop x;drop z;ok
+OK|restore by moving back|init x;move x.a z;move z x.a;drop x;ok
+OK|new pair after full transfer|init x;move x y;init x;drop x;drop y;ok
+OK|assemble from unrelated owners|init z;init y.a;move z x.a;move y.a x.b;drop x;ok
+UNINIT|explicit move consumes even copy type|init v;move v w;read v;ok
+OK|shared read coexists with owner read|init x;share a x;read x;end a;drop x;ok
+OK|shared parent and child overlap|init x;share a x;share b x.a;end a;use b;end b;drop x;ok
+READONLY|shared loan forbids edit|init z;share a z;edit a;ok
+ALIAS|shared loan blocks write|init z;share a z;write z;ok
+ALIAS|shared child blocks parent move|init x;share a x.b;move x y;ok
+ALIAS|shared parent blocks child destruction|init x;share a x;drop x.a;ok
+ALIAS|exclusive owner read forbidden|init z;mut a z;read z;ok
+ALIAS|exclusive parent blocks shared field|init x;mut a x;share b x.a;ok
+ALIAS|shared field blocks exclusive parent|init x;share a x.a;mut b x;ok
+ALIAS|exclusive overlap rejected|init z;mut a z;mut b z;ok
+ALIAS|exclusive field blocks parent write|init x;mut a x.b;write x;ok
+ALIAS|exclusive field blocks parent destruction|init x;mut a x.a;drop x;ok
+OK|disjoint exclusive fields|init x;mut a x.a;mut b x.b;edit a;edit b;end b;end a;drop x;ok
+OK|shared sibling permits exclusive loan|init x;share a x.b;mut b x.a;end a;end b;drop x;ok
+OK|independent move under sibling loan|init x;mut a x.b;move x.a z;end a;drop x.b;drop z;ok
+OK|reinitialize unrelated field during borrow|init x.a;share a x.a;init x.b;end a;drop x;ok
+OK|copy through shared access|init v;share a v;copy v w;end a;ok
+ALIAS|copy blocked by exclusive owner|init v;mut a v;copy v w;ok
+BUSY|live register cannot be replaced|init x;share a x.a;share a x.b;ok
+OK|ended register may be rebound|init x;share a x.a;end a;mut a x.b;end a;drop x;ok
+EXPIRED|loan use requires definition|use a;ok
+EXPIRED|double end forbidden|share a p;end a;end a;ok
+EXPIRED|expired edit forbidden|init z;mut a z;end a;edit a;ok
+EXPIRED|new allocation cannot revive loan|init z;share a z;end a;drop z;init z;use a;ok
+LOAN|normal exit requires loan end|share a p;ok
+LOAN|error exit requires loan end|share a p;err
+ALIAS|remaining reader keeps lock|init x;share a x;share b x;end a;write x;ok
+OK|last loan release unlocks owner|init z;share a z;end a;write z;drop z;ok
+UNINIT|loan cannot span uninitialized field|init x.a;share a x;ok
+OK|view observes collection|init z;view a z;use a;end a;drop z;ok
+ALIAS|push invalidates view|init z;view a z;push z;ok
+ALIAS|view inhibits move|init z;view a z;move z x.a;ok
+OK|push after view ends|init z;view a z;end a;push z;drop z;ok
+TYPE|view only on collection|init x;view a x;ok
+TYPE|push only on collection|init v;push v;ok
+OK|closure may borrow within scope|init x;closure a x;use a;end a;drop x;ok
+ALIAS|capture prevents early free|init z;closure a z;drop z;ok
+ESCAPE|borrowed closure cannot escape|init x;closure a x.b;escape a;ok
+EXPIRED|expired closure access|share b p;closure a p;end a;use a;ok
+OK|owned closure transfer discharges owner|init z;capture z;ok
+UNINIT|owned capture consumes source|init x;capture x;read x;ok
+ALIAS|owned capture conflicts with loan|init z;view a z;capture z;ok
+OK|public borrowed parameter readable|read p;ok
+PUBLIC|public input immutable|write p;ok
+PUBLIC|public input cannot be destroyed|drop p;ok
+PUBLIC|public input cannot be consumed|return p;ok
+PUBLIC|cannot exclusively borrow public input|mut a p;ok
+TYPE|cannot move borrowed input to local|move p z;ok
+OK|declared public origin matches|share a p;origin a p;end a;ok
+ORIGIN|wrong public origin|share a p;origin a x;ok
+ORIGIN|local cannot masquerade as parameter|init x;share a x;origin a p;ok
+EXPIRED|cannot return expired local reference|init z;share a z;end a;drop z;origin a p;ok
+OK|owned return transfers destruction duty|init x;return x;ok
+LEAK|partial return leaves sibling|init x;return x.b;ok
+OK|ordinary owner crosses thread boundary|init z;send z;ok
+THREAD|local-only value cannot cross thread|init t;send t;ok
+OK|local-only destruction permitted|init t;drop t;ok
+ALIAS|cannot send borrowed owner|init x;share a x;send x;ok
+UNINIT|send is consuming|init z;send z;drop z;ok
+REGION|allocation needs open region|alloc z;ok
+REGION|no nested region|open;open;ok
+REGION|no unmatched close|close;ok
+REGION|region must close before exit|open;ok
+REGION|error path must close region|open;alloc z;err
+OK|region discharge on close|open;alloc x;close;ok
+OK|manual destruction removes regional obligation|open;alloc z;drop z;close;ok
+UNINIT|closed region invalidates place|open;alloc z;close;read z;ok
+UNINIT|reopening cannot resurrect old allocation|open;alloc x;close;open;read x;ok
+ALIAS|region close blocked by active child loan|open;alloc x;share a x.a;close;ok
+OK|outside loan survives region closure|init z;open;alloc x;share a z;close;end a;drop z;ok
+ESCAPE|region-backed return forbidden|open;alloc x;return x;ok
+ESCAPE|regional send forbidden|open;alloc z;send z;ok
+ESCAPE|regional capture forbidden|open;alloc z;capture z;ok
+ESCAPE|regional provenance follows move|open;alloc z;move z x.b;return x.b;ok
+ESCAPE|mixed pair cannot escape|open;alloc x.a;init x.b;return x;ok
+OK|region cleanup respects mixed field provenance|open;alloc x.b;init x.a;move x y;close;drop y.a;ok
+UNINIT|moved regional field expires|open;alloc y.a;move y.a z;close;read z;ok
+OK|independent primitive copy outlives region|open;alloc v;copy v w;close;read w;ok
+OK|slot reused outside region|open;alloc z;close;init z;drop z;ok
+OK|early return and error both clean up|init z;if 4;drop z;err;return z;ok
+LEAK|early return misses cleanup|init z;if 4;drop z;err;ok
+LEAK|propagated error misses cleanup|init z;if 4;drop z;ok;err
+UNINIT|conditional consumption blocks join read|init z;if 3;send z;read z;drop z;ok
+OK|different sinks agree on vacancy|init z;if 4;send z;goto 5;drop z;ok
+UNINIT|one arm cannot establish initialization|if 2;init z;drop z;ok
+OK|both arms initialize same owner|if 3;init z;goto 5;init x.a;move x.a z;drop z;ok
+ALIAS|conditional loan blocks mutation|init z;if 3;share a z;write z;drop z;ok
+EXPIRED|loan missing on one path|if 2;share a p;use a;end a;ok
+OK|loop restores ownership|init z;drop z;if 0;ok
+UNINIT|loop consumes same owner twice|init z;drop z;if 1;ok
+BUSY|loop carries loan over new definition|share a p;if 0;end a;ok
+OK|loop ends loan each iteration|share a p;use a;end a;if 0;ok
+OK|shared loan spans read loop|share a p;use a;if 1;end a;ok
+EXPIRED|loop use after previous release|share a p;use a;end a;if 1;ok
+OVERWRITE|loop initialization lacks prior cleanup|init z;if 0;drop z;ok
+OK|regional loop resets state|open;alloc z;close;if 0;ok
+REGION|loop opens region twice|open;if 0;close;ok
+OK|exclusive loan across edit loop|init z;mut a z;edit a;if 2;end a;drop z;ok
+UNINIT|branch partial move blocks whole access|init x;if 3;move x.a z;read x;drop x;ok
+OK|branch restores moved field before join|init x;if 4;move x.b z;move z x.b;drop x;ok
+EDGE|invalid forward jump|goto 9;ok
+EDGE|fallthrough off program|init v
+NOEXIT|closed cycle lacks exit|goto 0
+DEAD|unreachable instructions forbidden|ok;init z
+NUMBER|negative branch invalid|goto -1
+PLACE|undeclared variable|read r;ok
+PLACE|invalid nested field|init x.a.a;ok
+REGISTER|unknown loan register|share e p;ok
+UNSUPPORTED|unknown operation rejected|unsafe;ok
+UNSUPPORTED|extra operands rejected|drop x y;ok
+UNSUPPORTED|missing operand rejected|init;ok
+LENGTH|zero array rejected|array 0 0;ok
+LENGTH|short initializer rejected|array 3 2;ok
+LENGTH|long initializer rejected|array 2 3;ok
+OK|exact array bound permitted|array 4096 4096;ok
+LENGTH|array budget enforced|array 4097 4097;ok
+NUMBER|noninteger array rejected|array n 2;ok

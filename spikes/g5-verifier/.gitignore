@@ -1,0 +1,5 @@
+/bench
+/verify
+/*.exe
+/*.pdb
+/report.json

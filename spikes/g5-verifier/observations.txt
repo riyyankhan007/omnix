@@ -1,0 +1,8 @@
+regressions 161 positive 49
+artifact replay, tampering, freshness and diagnostic checks passed
+malformed and budget checks 2206
+model 50731 2000 accepted 1001 rejected 999 mismatches 0
+regressions 161 positive 49
+artifact replay, tampering, freshness and diagnostic checks passed
+malformed and budget checks 2206
+model 89012 3000 accepted 1447 rejected 1553 mismatches 0
