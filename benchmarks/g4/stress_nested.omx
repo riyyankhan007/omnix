@@ -1,0 +1,71 @@
+// Nested stress: recursion depth 60, each frame holding a 1000-int
+// list and 100-entry map live across the recursive call (deep stack
+// roots), plus string churn per frame. Arg = repetitions.
+// Checksum formula mirrored in stress_recovery.py.
+fn nest(d: Int) -> Int {
+    var xs: ListInt = [];
+    for i in range(0, 1000) {
+        push_int(xs, i + d);
+    }
+    var m = map_string_int();
+    for i in range(0, 100) {
+        map_put(m, "n" + int_to_string(i), i * d);
+    }
+    var churn = 0;
+    var i = 0;
+    while i < 2000 {
+        let s = "nest-" + int_to_string(d) + "-" + int_to_string(i % 100);
+        churn = churn + string_len(s) % 5;
+        i = i + 1;
+    }
+    var total = 0;
+    for x in xs {
+        total = total + x;
+    }
+    var mtotal = 0;
+    for j in range(0, 100) {
+        match map_get(m, "n" + int_to_string(j)) {
+            Some(v) => {
+                mtotal = mtotal + v;
+            }
+            None => {
+                mtotal = mtotal - 999999;
+            }
+        }
+    }
+    let here = (total + mtotal + churn + len(xs) + len(m)) % 1000000007;
+    if d == 0 {
+        return here;
+    }
+    return (here + nest(d - 1)) % 1000000007;
+}
+
+fn main() {
+    var reps = 10;
+    if arg_count() > 0 {
+        match arg(0) {
+            Some(text) => {
+                match string_to_int(text) {
+                    Ok(v) => {
+                        reps = v;
+                    }
+                    Err(e) => {
+                        reps = 0;
+                    }
+                }
+            }
+            None => {
+                reps = 0;
+            }
+        }
+    }
+    var checksum = 0;
+    var r = 0;
+    while r < reps {
+        checksum = (checksum * 31 + nest(60)) % 1000000007;
+        r = r + 1;
+    }
+    print("stress_nested");
+    print("reps=" + int_to_string(reps));
+    print("checksum=" + int_to_string(checksum));
+}

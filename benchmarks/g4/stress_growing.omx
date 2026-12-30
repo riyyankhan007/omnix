@@ -1,0 +1,77 @@
+// Growing-live stress: each round grows a 200k list, 50k-entry map and
+// 20k string list, churns 200k garbage strings while they are live
+// (forcing collections that must scan the live set), verifies sums,
+// then drops everything by returning. Arg = rounds.
+// Checksum formula mirrored in stress_recovery.py.
+fn round(r: Int) -> Int {
+    var xs: ListInt = [];
+    for i in range(0, 200000) {
+        push_int(xs, (i * 7 + r) % 1000);
+    }
+    var m = map_string_int();
+    for i in range(0, 50000) {
+        map_put(m, "k" + int_to_string(i), i + r);
+    }
+    var ss: ListString = [];
+    for i in range(0, 20000) {
+        push_string(ss, "v" + int_to_string(i % 100));
+    }
+    var churn = 0;
+    var i = 0;
+    while i < 200000 {
+        let s = "garbage-" + int_to_string(i % 1000) + "-padding-padding";
+        churn = churn + string_len(s) % 7;
+        i = i + 1;
+    }
+    var total = 0;
+    for x in xs {
+        total = total + x;
+    }
+    var mtotal = 0;
+    for j in range(0, 50000) {
+        match map_get(m, "k" + int_to_string(j)) {
+            Some(v) => {
+                mtotal = mtotal + v;
+            }
+            None => {
+                mtotal = mtotal - 999999;
+            }
+        }
+    }
+    var stotal = 0;
+    for s in ss {
+        stotal = stotal + string_len(s);
+    }
+    return (total % 1000000007 + mtotal % 1000000007 + stotal + churn
+        + len(xs) + len(m) + len(ss)) % 1000000007;
+}
+
+fn main() {
+    var rounds = 10;
+    if arg_count() > 0 {
+        match arg(0) {
+            Some(text) => {
+                match string_to_int(text) {
+                    Ok(v) => {
+                        rounds = v;
+                    }
+                    Err(e) => {
+                        rounds = 0;
+                    }
+                }
+            }
+            None => {
+                rounds = 0;
+            }
+        }
+    }
+    var checksum = 0;
+    var r = 0;
+    while r < rounds {
+        checksum = (checksum * 31 + round(r)) % 1000000007;
+        r = r + 1;
+    }
+    print("stress_growing");
+    print("rounds=" + int_to_string(rounds));
+    print("checksum=" + int_to_string(checksum));
+}
