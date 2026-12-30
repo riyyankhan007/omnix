@@ -928,13 +928,21 @@ fn find_cc() -> Option<String> {
 fn secure_cache_dir(d: &Path) -> bool {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
         if let Ok(m) = std::fs::symlink_metadata(d) {
             if m.file_type().is_symlink() || !m.is_dir() {
                 return false;
             }
-            // Private dir only: no group/other access bits.
-            return m.permissions().mode() & 0o022 == 0;
+            // Owner must match parent (HOME) owner; other-writable
+            // rejected. Group-writable by owner's group is accepted
+            // (umask 0007 environments), pre-planted other-owner dirs
+            // are not.
+            let parent_uid = d
+                .parent()
+                .and_then(|p| std::fs::metadata(p).ok())
+                .map(|p| p.uid());
+            return m.permissions().mode() & 0o002 == 0
+                && parent_uid.map(|u| u == m.uid()).unwrap_or(false);
         }
         if let Some(parent) = d.parent() {
             let _ = std::fs::create_dir_all(parent);
@@ -957,9 +965,15 @@ fn trusted_cache_file(f: &Path) -> bool {
             }
             #[cfg(unix)]
             {
-                use std::os::unix::fs::PermissionsExt;
-                if m.permissions().mode() & 0o022 != 0 {
-                    return false; // group/other-writable cache object
+                use std::os::unix::fs::{MetadataExt, PermissionsExt};
+                let parent_uid = f
+                    .parent()
+                    .and_then(|p| std::fs::metadata(p).ok())
+                    .map(|p| p.uid());
+                if m.permissions().mode() & 0o002 != 0
+                    || !parent_uid.map(|u| u == m.uid()).unwrap_or(false)
+                {
+                    return false; // other-writable or other-owner cache object
                 }
             }
             true
