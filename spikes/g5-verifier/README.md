@@ -1,12 +1,13 @@
-# Astra G5 experimental ownership checker, Phase 2
+# Astra G5 experimental ownership checker, Phase 3
 
-[Draft PR 5](https://github.com/riyyankhan007/omnix/pull/5) builds on research commit ee98b1c and G4 base 20a5ba597683b8288f6f4e484a2bb7a2c6f0979b. No production entry point or workflow is changed. The semantics below are working hypotheses for independent review.
+[Draft PR 5](https://github.com/riyyankhan007/omnix/pull/5) builds on research commit ee98b1c and G4 base 20a5ba597683b8288f6f4e484a2bb7a2c6f0979b. The dedicated workflow runs only on Astra branch pushes. See [Phase 3 integration, audit findings and production gates](PHASE3.md). The semantics below are working hypotheses for independent review.
 
 ## Reproduce
 
 Use a trusted checkout, Python 3.11 and stable Rust with a working linker. No package installation is required. Run from spikes/g5-verifier.
 
 ~~~sh
+git fetch origin gemini/g5-memory-runtime
 python ci.py
 python phase2.py 51731 1200
 python check.py report "v2 let file Resource|init file;drop file;ok" > report.json
@@ -17,7 +18,7 @@ python measure.py
 
 On Windows x64 GNU without GCC, set `$env:ASTRA_RUSTFLAGS="-C linker=rust-lld -C link-self-contained=yes"` before ci.py. Add those two -C flags directly to the benchmark build too. The proposed Windows hosted runner uses its default MSVC toolchain. ci.py builds verify.rs, lifecycle.rs, a read-only production compiler rlib and adapter.rs, then executes all checks including command-line replay. Look for the final lifecycle trace summary and exit status zero. To run a single program, pipe one line into ./verify or .\verify.exe. To inspect an advisory projection, pipe Omnix source into ./adapter or .\adapter.exe.
 
-g5-proposed.yml is an **inactive proposal** for .github/workflows/g5-verification.yml. It checks out the exact PR head on Linux, Windows and macOS, disables persisted credentials and runs ci.py independently of G4. A separate approval and Muse coordination are pending before activation. The inherited workflow provides no G5 result. Windows x64 GNU is the only locally observed host. Linux, macOS and hosted Windows execution are unverified.
+The standalone G5 matrix checks out the exact Astra SHA plus a separate pinned Gemini revision. Only the Windows GNU execution is recorded locally in observations.txt. Hosted results are separate GitHub Actions records.
 
 ## Typed input
 
@@ -55,7 +56,7 @@ Reports bind IR bytes, dialect, checker binary digest and version. Replay recomp
 
 lifecycle.rs owns heap buffers and records real Rust Drop calls. Nine traces cover declaration order, single destruction, partial construction, partial move, replacement, early and normal return, propagation, nested LIFO regions and a caught panic with remaining field cleanup. The runner expects the panic hook on stderr and verifies the exact trace. Panic during another unwind, cancellation, abort mode, OS resource failure and actual Omnix destructor lowering are unverified. The abstract checker assumes infallible cleanup, so the panic trace exposes a specification decision.
 
-adapter.rs invokes the unmodified Omnix compiler, then examines its typed MIR by shared reference. The supported subset is a single main block with immutable Int, Bool and Unit locals, constants, copies, print and a void return. Each operation keeps its original line, column and byte offset in a parallel source map. The block span supplies the terminator location. Effects beyond output, mutable or unsupported locals, arithmetic, calls, extra CFG blocks and nontrivial contracts are rejected. No production ownership decision depends on this tool. phase2.py interprets the projected operations separately and compares output with G4 for four programs, checks span offsets, and expects rejection on five other inputs. Advisory success for this subset says nothing about G4 aliasing containers. Use only trusted bounded source fixtures.
+The adapter now handles a controlled subset of immutable scalars, strings and ListInt programs. See PHASE3.md for the translation contract and runtime limits. Use only trusted bounded fixtures.
 
 ## Allocation measurements
 

@@ -40,7 +40,7 @@ fn trivial(t: &str) -> bool {
 impl Schema {
     fn valid(&self, t: &str) -> R<()> {
         if trivial(t)
-            || matches!(t, "Resource" | "Local" | "ListInt" | "ListBool")
+            || matches!(t, "Resource" | "Local" | "ListInt" | "ListBool" | "String")
             || self.layouts.contains_key(t)
         {
             Ok(())
@@ -149,6 +149,25 @@ fn handle(name: &str) -> R<(&str, usize)> {
     Ok((r, g))
 }
 impl State {
+    fn operand(&self, sc: &Schema, p: &str, ty: &str, edit: bool) -> R<()> {
+        let (actual, ids) = sc.place(p)?;
+        if actual != ty {
+            return Err("TYPE");
+        }
+        if edit {
+            self.writable(sc, ids)?
+        }
+        self.access(ids, edit)
+    }
+    fn produce(&mut self, sc: &Schema, p: &str, ty: &str) -> R<()> {
+        let (actual, ids) = sc.place(p)?;
+        if actual != ty {
+            return Err("TYPE");
+        }
+        self.empty(sc, ids)?;
+        self.slots[ids[0]] = (self.fresh()?, 0);
+        Ok(())
+    }
     fn fresh(&mut self) -> R<usize> {
         if self.serial >= 256 {
             return Err("LIMIT");
@@ -191,6 +210,43 @@ impl State {
     }
     fn step(&mut self, sc: &Schema, pc: usize, w: &[&str]) -> R<Vec<(usize, State)>> {
         match w {
+            ["text", dest, bytes] => {
+                decode_text(bytes)?;
+                self.produce(sc, dest, "String")?;
+            }
+            ["clone_text", src, dest] => {
+                self.operand(sc, src, "String", false)?;
+                self.produce(sc, dest, "String")?;
+            }
+            ["concat", a, b, dest] => {
+                self.operand(sc, a, "String", false)?;
+                self.operand(sc, b, "String", false)?;
+                self.produce(sc, dest, "String")?;
+            }
+            ["list", dest] => self.produce(sc, dest, "ListInt")?,
+            ["append", p, v, dest] => {
+                self.operand(sc, p, "ListInt", true)?;
+                self.operand(sc, v, "Int", false)?;
+                self.produce(sc, dest, "Unit")?;
+            }
+            ["at", p, i, dest] => {
+                self.operand(sc, p, "ListInt", false)?;
+                self.operand(sc, i, "Int", false)?;
+                self.produce(sc, dest, "Int")?;
+            }
+            ["str_len" | "len_int", p, dest] => {
+                self.operand(
+                    sc,
+                    p,
+                    if w[0] == "str_len" {
+                        "String"
+                    } else {
+                        "ListInt"
+                    },
+                    false,
+                )?;
+                self.produce(sc, dest, "Int")?;
+            }
             ["const", p, value] => {
                 let (ty, ids) = sc.place(p)?;
                 match ty.as_str() {
@@ -204,7 +260,7 @@ impl State {
             }
             ["output", p] => {
                 let (ty, ids) = sc.place(p)?;
-                if !matches!(ty.as_str(), "Int" | "Bool") {
+                if !matches!(ty.as_str(), "Int" | "Bool" | "String") {
                     return Err("TYPE");
                 }
                 self.access(ids, false)?;
@@ -418,6 +474,17 @@ impl State {
         }
         Ok(vec![(pc + 1, self.clone())])
     }
+}
+pub fn decode_text(bytes: &str) -> R<String> {
+    let digits = bytes.strip_prefix('x').ok_or("ENCODING")?;
+    if digits.len() % 2 != 0 || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("ENCODING");
+    }
+    let data = (0..digits.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&digits[i..i + 2], 16).map_err(|_| "ENCODING"))
+        .collect::<R<Vec<_>>>()?;
+    String::from_utf8(data).map_err(|_| "ENCODING")
 }
 pub fn verify(body: &str) -> Result<(), (usize, &'static str)> {
     if body.len() > 8189 {

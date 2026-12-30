@@ -1,4 +1,4 @@
-"""Single entry point for the proposed three-host matrix and local checks."""
+"""Single entry point for the three-host matrix and local checks."""
 import os
 from pathlib import Path
 import shlex
@@ -34,6 +34,9 @@ if __name__ == '__main__':
     python('check.py')
     python('check.py', '89012', '3000')
     python('phase2.py')
+    python('gemini.py', '--runtime-only')
+    build('integrated', '--extern', 'runtime=libruntime.rlib')
+    python('phase3.py')
     artifact = 'phase2-report.json'
     ir = 'v2 let value Resource|init value;drop value;ok'
     with open(artifact, 'wb') as out:

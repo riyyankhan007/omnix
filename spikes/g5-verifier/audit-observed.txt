@@ -1,0 +1,99 @@
+
+running 12 tests
+test bounded_collection ... ok
+test bounds_after_store ... FAILED
+test fallible_capacity ... FAILED
+test join_equivalence ... FAILED
+test local_last_owner ... FAILED
+test region_failures ... ok
+test region_reset_reuses_chunks ... FAILED
+test shared_last_owner ... FAILED
+test straight_line_equivalence ... ok
+test strategy_requires_proof ... FAILED
+test strings ... ok
+test zero_layout_alignment ... FAILED
+
+successes:
+
+---- strings stdout ----
+SSO bytes 24 32 40
+
+
+successes:
+    bounded_collection
+    region_failures
+    straight_line_equivalence
+    strings
+
+failures:
+
+---- bounds_after_store stdout ----
+
+thread 'bounds_after_store' panicked at audit.rs:215:5:
+assertion `left == right` failed
+  left: None
+ right: Some(Bounds)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- fallible_capacity stdout ----
+
+thread 'fallible_capacity' panicked at /rustc/library/alloc\src\raw_vec\mod.rs:29:5:
+capacity overflow
+
+thread 'fallible_capacity' panicked at audit.rs:134:5:
+expected a controlled capacity error
+
+---- join_equivalence stdout ----
+
+thread 'join_equivalence' panicked at audit.rs:193:5:
+assertion `left == right` failed
+  left: ["8"]
+ right: ["7"]
+
+---- local_last_owner stdout ----
+
+thread 'local_last_owner' panicked at audit.rs:30:5:
+assertion `left == right` failed
+  left: 0
+ right: 1
+
+---- region_reset_reuses_chunks stdout ----
+
+thread 'region_reset_reuses_chunks' panicked at audit.rs:78:5:
+assertion `left == right` failed
+  left: 576
+ right: 192
+
+---- shared_last_owner stdout ----
+
+thread 'shared_last_owner' panicked at audit.rs:42:5:
+assertion `left == right` failed
+  left: 0
+ right: 1
+
+---- strategy_requires_proof stdout ----
+
+thread 'strategy_requires_proof' panicked at audit.rs:150:5:
+assertion `left != right` failed
+  left: Stack
+ right: Stack
+
+---- zero_layout_alignment stdout ----
+
+thread 'zero_layout_alignment' panicked at audit.rs:85:5:
+assertion `left == right` failed
+  left: 1
+ right: 0
+
+
+failures:
+    bounds_after_store
+    fallible_capacity
+    join_equivalence
+    local_last_owner
+    region_reset_reuses_chunks
+    shared_last_owner
+    strategy_requires_proof
+    zero_layout_alignment
+
+test result: FAILED. 4 passed; 8 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s

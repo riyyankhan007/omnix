@@ -21,7 +21,16 @@ jobs:
         with:
           python-version: '3.11'
       - uses: dtolnay/rust-toolchain@stable
-      - name: Build and run both verifiers, models, adapter, destructors and replay
+      - name: Read pinned Gemini runtime in a separate checkout
+        uses: actions/checkout@v4
+        with:
+          ref: 845f8e212be67146d1b3b9fcee65af182b945995
+          path: gemini-input
+          persist-credentials: false
+          sparse-checkout: spikes/g5-runtime/src
+      - name: Verify models, MIR projection, replay and integrated runtime traces
+        env:
+          GEMINI_GIT: ${{ github.workspace }}/gemini-input
         run: python spikes/g5-verifier/ci.py
       - name: Retain replay evidence and failing seeds
         if: always()

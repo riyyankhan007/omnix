@@ -73,7 +73,7 @@ def adapter():
         ('fn main(){\n let n=123;\n print(n);print(n);\n}', ['123','123']),
         ('fn main(){let a=42;print(a);print(true);}', ['42','true']),
         ('fn main(){print(1+2);}', 'INSTRUCTION'),
-        ('fn main(){print("text");}', 'LOCAL'),
+        ('fn main(){print(1.5);}', 'LOCAL'),
         ('fn main(){var x=1;x=2;print(x);}', 'LOCAL'),
         ('fn main(){if true {print(1);}else{print(2);}}', 'SIGNATURE_OR_CFG'),
         ('fn main(){print(missing);}', 'FRONTEND'),
