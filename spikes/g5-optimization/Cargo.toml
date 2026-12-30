@@ -1,0 +1,12 @@
+[package]
+name = "omnix-g5-optimization-spike"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Isolated experimental G5 IR optimization passes (escape, stack promotion, SROA, homing, BCE, const fold, DCE, LICM, inline)."
+
+[lib]
+path = "src/lib.rs"
+
+[profile.release]
+overflow-checks = true

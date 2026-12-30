@@ -1,0 +1,12 @@
+[package]
+name = "omnix-g5-runtime-spike"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Isolated experimental G5 memory runtime prototypes (strings, regions, collections, Rc/Arc/Weak)."
+
+[lib]
+path = "src/lib.rs"
+
+[profile.release]
+overflow-checks = true
