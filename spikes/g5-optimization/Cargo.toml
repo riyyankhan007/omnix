@@ -8,5 +8,7 @@ description = "Isolated experimental G5 IR optimization passes (escape, stack pr
 [lib]
 path = "src/lib.rs"
 
+[workspace]
+
 [profile.release]
 overflow-checks = true

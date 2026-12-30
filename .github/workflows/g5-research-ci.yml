@@ -67,6 +67,6 @@ jobs:
         with:
           components: miri
       - name: Run Miri on g5-runtime
-        run: cargo miri test --manifest-path spikes/g5-runtime/Cargo.toml
+        run: cargo +nightly miri test --manifest-path spikes/g5-runtime/Cargo.toml
       - name: Run Miri on g5-optimization
-        run: cargo miri test --manifest-path spikes/g5-optimization/Cargo.toml
+        run: cargo +nightly miri test --manifest-path spikes/g5-optimization/Cargo.toml

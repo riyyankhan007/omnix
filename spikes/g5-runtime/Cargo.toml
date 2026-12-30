@@ -8,5 +8,7 @@ description = "Isolated experimental G5 memory runtime prototypes (strings, regi
 [lib]
 path = "src/lib.rs"
 
+[workspace]
+
 [profile.release]
 overflow-checks = true
