@@ -23,16 +23,19 @@ fn main() -> ExitCode {
     let mut steps: u64 = 1_000_000;
     let mut limits = Limits::default();
     let mut emit: Option<String> = None;
+    let mut output: Option<String> = None;
+    let mut target: Option<String> = None;
     let mut i = 0;
     let parse_pos = |v: &str| -> Option<u64> { v.parse::<u64>().ok().filter(|x| *x > 0) };
     while i < args.len() {
         match args[i].as_str() {
             "--json" => {}
             "--version" => {
-                println!("omnix-rs 0.2.0 (G2)");
+                println!("omnix-rs 0.3.0 (G3)");
                 return ExitCode::SUCCESS;
             }
-            "--steps" | "--max-source-bytes" | "--max-ast-depth" | "--emit" => {
+            "--steps" | "--max-source-bytes" | "--max-ast-depth" | "--emit" | "-o" | "--output"
+            | "--target" => {
                 let flag = args[i].clone();
                 i += 1;
                 let Some(v) = args.get(i) else {
@@ -46,7 +49,11 @@ fn main() -> ExitCode {
                         "omnix-rs",
                     );
                 };
-                if flag == "--emit" {
+                if flag == "-o" || flag == "--output" {
+                    output = Some(v.clone());
+                } else if flag == "--target" {
+                    target = Some(v.clone());
+                } else if flag == "--emit" {
                     if v != "hir" && v != "mir" {
                         return fail(
                             &Diagnostic::new(
@@ -112,18 +119,18 @@ fn main() -> ExitCode {
         return fail(
             &Diagnostic::new(
                 "OMX-CLI-001",
-                "usage: omnix-rs check|run <file> [--json] [--emit hir|mir] [--steps N]",
+                "usage: omnix-rs check|run|build <file> [--json] [--emit hir|mir] [--steps N] [-o out] [--target triple]",
                 Span::default(),
             ),
             json,
             "omnix-rs",
         );
     };
-    if cmd != "check" && cmd != "run" {
+    if cmd != "check" && cmd != "run" && cmd != "build" {
         return fail(
             &Diagnostic::new(
                 "OMX-CLI-001",
-                "command must be check or run",
+                "command must be check, run or build",
                 Span::default(),
             ),
             json,
@@ -175,6 +182,51 @@ fn main() -> ExitCode {
             }
         );
         return ExitCode::SUCCESS;
+    }
+    if cmd == "build" {
+        let opts = omnix_codegen::BuildOptions {
+            target: target.clone(),
+            limits,
+        };
+        let default_out = {
+            let stem = std::path::Path::new(&file)
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "program".into());
+            if target.is_some() {
+                format!("{stem}.o")
+            } else if cfg!(windows) {
+                format!("{stem}.exe")
+            } else {
+                stem
+            }
+        };
+        let out = output.unwrap_or(default_out);
+        let result = if target.is_some() {
+            omnix_codegen::compile_object(&mir_prog, &opts).and_then(|bytes| {
+                std::fs::write(&out, &bytes)
+                    .map_err(|e| Diagnostic::new("OMX-IO-001", e.to_string(), Span::default()))?;
+                Ok(std::path::PathBuf::from(&out))
+            })
+        } else {
+            omnix_codegen::build_executable(&mir_prog, std::path::Path::new(&out), &opts)
+        };
+        return match result {
+            Ok(path) => {
+                let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                if json {
+                    println!(
+                        "{{\"bytes\": {}, \"ok\": true, \"output\": {:?}, \"schema_version\": 1}}",
+                        size,
+                        path.display().to_string()
+                    );
+                } else {
+                    println!("built {} ({} bytes)", path.display(), size);
+                }
+                ExitCode::SUCCESS
+            }
+            Err(d) => fail(&d, json, &file),
+        };
     }
     if cmd == "check" {
         if json {

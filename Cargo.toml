@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/omnix-compiler", "crates/omnix-cli"]
+members = ["crates/omnix-compiler", "crates/omnix-codegen", "crates/omnix-cli"]
 
 [workspace.package]
 edition = "2021"
