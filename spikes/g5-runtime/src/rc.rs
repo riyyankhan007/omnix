@@ -6,7 +6,7 @@
 
 use crate::RuntimeError;
 use std::cell::Cell;
-use std::ptr::{self, NonNull};
+use std::ptr::NonNull;
 use std::sync::atomic::{fence, AtomicUsize, Ordering};
 
 struct LocalInner<T> {
@@ -65,8 +65,10 @@ impl<T> LocalRc<T> {
         inner.weak.set(next);
         Ok(LocalWeak { ptr: self.ptr })
     }
+}
 
-    pub fn as_ref(&self) -> &T {
+impl<T> AsRef<T> for LocalRc<T> {
+    fn as_ref(&self) -> &T {
         unsafe { &self.ptr.as_ref().value }
     }
 }
@@ -79,7 +81,7 @@ impl<T> Drop for LocalRc<T> {
         if prev == 1 {
             // Strong count is now 0 before drop runs (re-entrant weak upgrades see None).
             unsafe {
-                ptr::drop_in_place(&mut (*self.ptr.as_ptr()).value);
+                std::mem::ManuallyDrop::drop(&mut (*self.ptr.as_ptr()).value);
             }
             let wprev = inner.weak.get();
             inner.weak.set(wprev - 1);
@@ -184,8 +186,10 @@ impl<T> SharedArc<T> {
             }
         }
     }
+}
 
-    pub fn as_ref(&self) -> &T {
+impl<T> AsRef<T> for SharedArc<T> {
+    fn as_ref(&self) -> &T {
         unsafe { &self.ptr.as_ref().value }
     }
 }
@@ -196,7 +200,9 @@ impl<T> Drop for SharedArc<T> {
         if inner.strong.fetch_sub(1, Ordering::Release) == 1 {
             // Synchronize with all prior Release decrements before dropping `value`.
             fence(Ordering::Acquire);
-            unsafe { ptr::drop_in_place(&mut (*self.ptr.as_ptr()).value) };
+            unsafe {
+                std::mem::ManuallyDrop::drop(&mut (*self.ptr.as_ptr()).value);
+            }
             if inner.weak.fetch_sub(1, Ordering::Release) == 1 {
                 fence(Ordering::Acquire);
                 unsafe { drop(Box::from_raw(self.ptr.as_ptr())) };

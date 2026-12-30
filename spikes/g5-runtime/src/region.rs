@@ -101,7 +101,11 @@ impl Region {
             let aligned = align_up(cur, align)?;
             let pad = aligned - cur;
             let needed = pad.checked_add(size).ok_or(RuntimeError::SizeOverflow)?;
-            if chunk.offset.checked_add(needed).map_or(false, |o| o <= chunk.cap) {
+            if chunk
+                .offset
+                .checked_add(needed)
+                .is_some_and(|o| o <= chunk.cap)
+            {
                 let ptr = unsafe { chunk.ptr.as_ptr().add(chunk.offset + pad) };
                 chunk.offset += needed;
                 self.allocated_bytes = next_total;

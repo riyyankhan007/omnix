@@ -48,16 +48,6 @@ impl<'a, T> Owned<'a, T> {
         })
     }
 
-    pub fn as_ref(&self) -> &T {
-        // SAFETY: `ptr` is valid and initialized for the lifetime of `self`.
-        unsafe { self.ptr.as_ref() }
-    }
-
-    pub fn as_mut(&mut self) -> &mut T {
-        // SAFETY: `self` holds unique ownership.
-        unsafe { self.ptr.as_mut() }
-    }
-
     /// Consumes the owner, returns the inner value, and releases heap storage once.
     pub fn into_inner(self) -> T {
         let this = std::mem::ManuallyDrop::new(self);
@@ -69,6 +59,20 @@ impl<'a, T> Owned<'a, T> {
             this.ledger.release(this.charged);
         }
         value
+    }
+}
+
+impl<'a, T> AsRef<T> for Owned<'a, T> {
+    fn as_ref(&self) -> &T {
+        // SAFETY: `ptr` is valid and initialized for the lifetime of `self`.
+        unsafe { self.ptr.as_ref() }
+    }
+}
+
+impl<'a, T> AsMut<T> for Owned<'a, T> {
+    fn as_mut(&mut self) -> &mut T {
+        // SAFETY: `self` holds unique ownership.
+        unsafe { self.ptr.as_mut() }
     }
 }
 

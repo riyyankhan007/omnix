@@ -28,6 +28,7 @@ pub struct StrView<'a> {
 }
 
 impl<'a> StrView<'a> {
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(s: &'a str) -> Self {
         Self { bytes: s.as_bytes() }
     }
