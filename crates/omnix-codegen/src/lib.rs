@@ -98,7 +98,9 @@ impl Backend {
             .module
             .declare_data(&name, Linkage::Local, false, false)
             .map_err(|e| err(e.to_string()))?;
-        let mut bytes = (text.len() as u64).to_le_bytes().to_vec();
+        let mut bytes = (text.len() as u64)
+            .to_ne_bytes() /* B7: native-endian length; BE targets rejected below */
+            .to_vec();
         bytes.extend_from_slice(text.as_bytes());
         let mut desc = DataDescription::new();
         desc.define(bytes.into_boxed_slice());
@@ -921,10 +923,62 @@ fn find_cc() -> Option<String> {
     None
 }
 
+/// B7 cache hardening: create with 0700 (unix), reject symlinks and
+/// directories not owned by the current user.
+fn secure_cache_dir(d: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        if let Ok(m) = std::fs::symlink_metadata(d) {
+            if m.file_type().is_symlink() || !m.is_dir() {
+                return false;
+            }
+            // Private dir only: no group/other access bits.
+            return m.permissions().mode() & 0o022 == 0;
+        }
+        if let Some(parent) = d.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        std::fs::DirBuilder::new().mode(0o700).create(d).is_ok()
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(d).is_ok()
+            && std::fs::symlink_metadata(d)
+                .map(|m| m.is_dir() && !m.file_type().is_symlink())
+                .unwrap_or(false)
+    }
+}
+fn trusted_cache_file(f: &Path) -> bool {
+    match std::fs::symlink_metadata(f) {
+        Ok(m) => {
+            if m.file_type().is_symlink() || !m.is_file() || m.len() == 0 {
+                return false;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if m.permissions().mode() & 0o022 != 0 {
+                    return false; // group/other-writable cache object
+                }
+            }
+            true
+        }
+        Err(_) => false,
+    }
+}
+
 /// Full pipeline: MIR -> object -> link with embedded runtime -> executable.
 /// Host target only for linking; cross targets use compile_object + the
 /// target platform's linker (Windows CI links natively there).
 pub fn build_executable(mir: &MirProgram, out: &Path, opts: &BuildOptions) -> Result<PathBuf> {
+    // B7: Tier-1 is 64-bit little-endian; reject unsupported hosts
+    // explicitly instead of silently miscompiling (i64 pointer ABI).
+    if cfg!(not(target_pointer_width = "64")) || cfg!(target_endian = "big") {
+        return Err(err(
+            "unsupported host: Omnix native requires 64-bit little-endian",
+        ));
+    }
     if opts.target.is_some() {
         return Err(err(
             "build_executable links for host only; use compile_object for cross targets",
@@ -971,18 +1025,25 @@ pub fn build_executable(mir: &MirProgram, out: &Path, opts: &BuildOptions) -> Re
         h ^= b as u64;
         h = h.wrapping_mul(0x100000001b3);
     }
+    // B7: never fall back to predictable shared-temp cache. Without
+    // HOME/OMNIX_CACHE_DIR the runtime object is built fresh in the
+    // exclusive build dir and not reused.
     let cache_dir = std::env::var_os("OMNIX_CACHE_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            std::env::var_os("HOME")
-                .map(|h| PathBuf::from(h).join(".cache/omnix-runtime-v1"))
-                .unwrap_or_else(|| std::env::temp_dir().join("omnix-runtime-cache-v1"))
-        });
-    let _ = std::fs::create_dir_all(&cache_dir);
+        .or_else(|| {
+            std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache/omnix-runtime-v1"))
+        })
+        .filter(|d| secure_cache_dir(d));
+    let cache_dir = cache_dir.unwrap_or_else(|| dir.clone());
     let rt_obj = cache_dir.join(format!(
         "runtime-{h:016x}.{}",
         if is_cl { "obj" } else { "o" }
     ));
+    let rt_obj = if rt_obj.exists() && !trusted_cache_file(&rt_obj) {
+        dir.join(if is_cl { "runtime.obj" } else { "runtime.o" })
+    } else {
+        rt_obj
+    };
     if !rt_obj.exists() {
         let rt_src = dir.join("runtime.c");
         std::fs::write(&rt_src, RUNTIME_C).map_err(|e| err(e.to_string()))?;

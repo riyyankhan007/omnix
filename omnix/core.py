@@ -130,6 +130,13 @@ def lex(source):
                 raise OmnixError(f"{line}:{col}: unterminated string literal", code="OMX-LEX-002", line=line, column=col)
             raise OmnixError(f"{line}:{col}: unexpected character {source[pos]!r}", code="OMX-LEX-001", line=line, column=col)
         kind, value = m.lastgroup, m.group()
+        if kind == "string":
+            # QA-D9: validate at lex time (control chars/escapes) so
+            # diagnostic precedence matches Rust lexer OMX-LEX-002.
+            try:
+                json.loads(value).encode("utf-8")
+            except (ValueError, UnicodeError):
+                raise OmnixError(f"{line}:{col}: invalid string escape or Unicode scalar", code="OMX-LEX-002", line=line, column=col)
         if kind not in ("space", "comment"):
             out.append(Token(value if kind == "op" or value in KEYWORDS else kind, value, line, col))
         if "\n" in value:
@@ -704,6 +711,9 @@ def checked(v,t):
     if not MIN <= v <= MAX: t.fail("integer overflow", code="OMX-RUNTIME-001")
     return v
 
+def _io_reason(e):
+    import errno as _e
+    return {_e.ENOENT:"No such file or directory",_e.EACCES:"Permission denied",_e.EPERM:"Permission denied",_e.EEXIST:"File exists",_e.EINVAL:"Invalid argument",_e.EISDIR:"Is a directory",_e.ENOTDIR:"Not a directory"}.get(e.errno,"I/O error")
 class Runtime:
     # Execution-step semantics (QA-D10, docs/G4-D10.md): one step is
     # charged, before the charged action, for (a) entry into a user
@@ -721,7 +731,15 @@ class Runtime:
     def __init__(self, funcs, emit=print, steps=1_000_000, limits=None, structs=None, enums=None, args=None):
         if isinstance(steps,bool) or not isinstance(steps,int) or steps<=0: raise OmnixError('steps must be a positive integer', code='OMX-LIMIT-000')
         self.funcs=funcs; self.emit=emit; self.steps=steps; self.depth=0; self.limits=limits or Limits()
-        self.structs=structs or {}; self.enums=enums or {}; self.args=list(args or [])
+        self.structs=structs or {}; self.enums=enums or {}
+        # QA-D4: sanitize argv at boundary: surrogateescape/invalid
+        # UTF-8 args become None, matching native/MIR arg().
+        self.args=[]
+        for _a in (args or []):
+            if _a is None: self.args.append(None); continue
+            try: _a.encode('utf-8'); self.args.append(_a)
+            except (UnicodeEncodeError, AttributeError): self.args.append(None)
+        self.alloc_bytes=0
     def tick(self,t):
         self.steps-=1
         if self.steps<0: t.fail("execution step limit exceeded", code="OMX-LIMIT-007")
@@ -799,6 +817,21 @@ class Runtime:
             return None
         return None
     def builtin(self,name,args,t):
+        # A6 allocation budget + string limit on all producers.
+        self.alloc_bytes += 64 + sum(len(x.encode('utf-8')) if isinstance(x,str) else 8*len(x) if isinstance(x,(list,dict)) else 16 for x in args)//16
+        if self.alloc_bytes > 256*1024*1024: t.fail("allocation budget exceeded",code="OMX-LIMIT-003")
+        r=self._builtin_impl(name,args,t)
+        def _over(v):
+            if isinstance(v,str): return len(v.encode('utf-8'))>self.limits.max_string_bytes
+            if isinstance(v,list): return any(_over(x) for x in v)
+            if isinstance(v,tuple) and v and v[0] in ("Some","Ok"): return _over(v[1])
+            return False
+        if _over(r):
+            if name=="read_file": return ("Err","string size limit exceeded")
+            t.fail("string size limit exceeded",code="OMX-LIMIT-003")
+        self.alloc_bytes += len(r.encode('utf-8')) if isinstance(r,str) else 8*len(r) if isinstance(r,(list,dict)) else 16
+        return r
+    def _builtin_impl(self,name,args,t):
         if name=="assert":
             if args[0] is not True: t.fail("contract assertion failed",code="OMX-CONTRACT-001")
             return None
@@ -872,7 +905,7 @@ class Runtime:
         if name=="uint_to_float": return float(a[0][1])
         if name in ("snapshot_int","snapshot_string","snapshot_float","snapshot_bool"): return list(a[0])
         if name=="arg_count": return len(self.args)
-        if name=="arg": return some(self.args[a[0]]) if 0<=a[0]<len(self.args) else ("None",)
+        if name=="arg": return some(self.args[a[0]]) if 0<=a[0]<len(self.args) and self.args[a[0]] is not None else ("None",)
         if name=="env":
             v=os.environb.get(a[0].encode())
             if v is None: return ("None",)
@@ -883,13 +916,13 @@ class Runtime:
             if not raw: return ("None",)
             try: line=raw.decode("utf-8")
             except UnicodeDecodeError: return ("None",)
-            return some(line.rstrip("\r\n"))
+            return some(line[:-1].removesuffix("\r") if line.endswith("\n") else line)
         if name=="read_file":
             if "\x00" in a[0]: return err("path contains NUL")
             try:
                 with open(a[0],"rb") as f: data=f.read()
-            except OSError:
-                return err(f"cannot read {a[0]}: No such file or directory")
+            except OSError as e:
+                return err(f"cannot read {a[0]}: {_io_reason(e)}")
             try: return ok(data.decode("utf-8"))
             except UnicodeDecodeError: return err(f"file is not valid UTF-8: {a[0]}")
         if name in ("write_file","append_file"):
@@ -898,8 +931,8 @@ class Runtime:
                 with open(a[0],"wb" if name=="write_file" else "ab") as f:
                     f.write(a[1].encode("utf-8"))
                 return ok(len(a[1].encode("utf-8")))
-            except OSError:
-                return err(f"cannot write {a[0]}: No such file or directory")
+            except OSError as e:
+                return err(f"cannot write {a[0]}: {_io_reason(e)}")
         if name=="file_exists": return False if "\x00" in a[0] else os.path.exists(a[0])
         t.fail(f"unknown builtin {name}",code="OMX-RUNTIME-003")
     def expr(self,e,scopes):
@@ -973,7 +1006,7 @@ class Runtime:
             return q if op=="/" else l-q*r
         if op=="+":
             if isinstance(l,str):
-                if len(l)+len(r) > self.limits.max_string_bytes: t.fail("string size limit exceeded", code="OMX-LIMIT-003")
+                if len(l.encode('utf-8'))+len(r.encode('utf-8')) > self.limits.max_string_bytes: t.fail("string size limit exceeded", code="OMX-LIMIT-003")
                 return l+r
             return checked(l+r,t)
         if op=="-": return checked(l-r,t)

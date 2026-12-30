@@ -28,6 +28,7 @@ pub struct Interpreter<'a> {
     prog: &'a MirProgram,
     pub output: Vec<String>,
     steps: u64,
+    alloc_bytes: u64,
     depth: usize,
     limits: Limits,
     pub args: Vec<Option<String>>,
@@ -48,6 +49,7 @@ impl<'a> Interpreter<'a> {
             prog,
             output: Vec::new(),
             steps,
+            alloc_bytes: 0,
             depth: 0,
             limits,
             args: Vec::new(),
@@ -89,13 +91,15 @@ impl<'a> Interpreter<'a> {
         }
         let mut bi = 0usize;
         loop {
-            let block = &f.blocks[bi];
+            let Some(block) = f.blocks.get(bi) else {
+                return Err(err("OMX-RUNTIME-003", "block out of range", f.span));
+            };
             if self.headers[idx][bi] {
                 self.tick(block.span)?;
             }
             for ins in &block.instrs {
                 let get = |locals: &Vec<Option<Value>>, id: usize| -> Result<Value> {
-                    locals[id].clone().ok_or_else(|| {
+                    locals.get(id).cloned().flatten().ok_or_else(|| {
                         err("OMX-RUNTIME-003", "use of uninitialized local", ins.span)
                     })
                 };
@@ -144,16 +148,23 @@ impl<'a> Interpreter<'a> {
                     locals[d] = Some(v);
                 }
             }
-            match block.term.as_ref().unwrap() {
+            let Some(term) = block.term.as_ref() else {
+                return Err(err("OMX-RUNTIME-003", "missing terminator", block.span));
+            };
+            match term {
                 Terminator::Goto(t) => bi = *t,
-                Terminator::Branch { cond, yes, no } => match locals[*cond] {
-                    Some(Value::Bool(true)) => bi = *yes,
-                    Some(Value::Bool(false)) => bi = *no,
-                    _ => return Err(err("OMX-RUNTIME-003", "branch cond not Bool", block.span)),
-                },
+                Terminator::Branch { cond, yes, no } => {
+                    match locals.get(*cond).cloned().flatten() {
+                        Some(Value::Bool(true)) => bi = *yes,
+                        Some(Value::Bool(false)) => bi = *no,
+                        _ => {
+                            return Err(err("OMX-RUNTIME-003", "branch cond not Bool", block.span))
+                        }
+                    }
+                }
                 Terminator::Return(v) => {
                     return Ok(match v {
-                        Some(id) => locals[*id].clone().unwrap_or(Value::Unit),
+                        Some(id) => locals.get(*id).cloned().flatten().unwrap_or(Value::Unit),
                         None => Value::Unit,
                     })
                 }
@@ -394,8 +405,50 @@ fn res_err(e: String) -> Value {
 }
 impl<'a> Interpreter<'a> {
     fn builtin(&mut self, name: &str, args: Vec<Value>, span: Span) -> Result<Value> {
+        // B6: malformed MIR traps here instead of silent no-op/default
+        // in individual arms: arity and argument types are checked
+        // against the builtin signature before dispatch.
+        let params: Option<Vec<crate::syntax::Ty>> =
+            if let Some(spec) = crate::builtins::lookup(name) {
+                Some(spec.params.to_vec())
+            } else {
+                crate::builtins::dynamic_signature(name, &self.prog.structs, &self.prog.enums)
+                    .map(|d| d.0)
+            };
+        if let Some(params) = params {
+            if args.len() != params.len()
+                || args.iter().zip(&params).any(|(v, t)| {
+                    let vt = v.ty();
+                    // None/Err values carry placeholder element type.
+                    vt != *t
+                        && !(vt.option_elem().is_some() && t.option_elem().is_some())
+                        && !(vt.result_elem().is_some() && t.result_elem().is_some())
+                })
+            {
+                return Err(err(
+                    "OMX-RUNTIME-003",
+                    &format!("builtin argument mismatch for {name}"),
+                    span,
+                ));
+            }
+        } else if !name.starts_with("option_") && !name.starts_with("result_") {
+            return Err(err(
+                "OMX-RUNTIME-003",
+                &format!("unknown builtin {name}"),
+                span,
+            ));
+        }
+        // A6: cumulative allocation budget for the interpreter
+        // (256 MiB charged on heap-producing builtin results and
+        // pushes), so ordinary source cannot exhaust host memory
+        // silently; exceeding it is a diagnostic, not an abort.
+        let charge: u64 = args.iter().map(value_bytes).sum();
+        self.alloc_bytes = self.alloc_bytes.saturating_add(charge / 16 + 64);
+        if self.alloc_bytes > 256 * 1024 * 1024 {
+            return Err(err("OMX-LIMIT-003", "allocation budget exceeded", span));
+        }
         let a = &args;
-        Ok(match name {
+        let result = match name {
             "assert" => {
                 if a[0] != Value::Bool(true) {
                     return Err(err("OMX-CONTRACT-001", "contract assertion failed", span));
@@ -819,14 +872,14 @@ impl<'a> Interpreter<'a> {
             }),
             "string_to_int" => {
                 let s = as_str(&a[0], span)?;
-                match s.trim().parse::<i64>() {
+                match s.trim_matches([' ', '\t', '\n', '\r']).parse::<i64>() {
                     Ok(v) => res_ok(Value::Int(v)),
                     Err(_) => res_err(format!("invalid integer: {s}")),
                 }
             }
             "string_to_float" => {
                 let s = as_str(&a[0], span)?;
-                match s.trim().parse::<f64>() {
+                match s.trim_matches([' ', '\t', '\n', '\r']).parse::<f64>() {
                     Ok(v) if v.is_finite() => res_ok(Value::Float(v)),
                     _ => res_err(format!("invalid float: {s}")),
                 }
@@ -881,7 +934,11 @@ impl<'a> Interpreter<'a> {
                     Ok(0) => opt(None),
                     Ok(_) => match String::from_utf8(buf) {
                         Ok(line) => opt(Some(Value::String(
-                            line.trim_end_matches(['\n', '\r']).to_string(),
+                            line.strip_suffix('\n')
+                                .unwrap_or(&line)
+                                .strip_suffix('\r')
+                                .unwrap_or(line.strip_suffix('\n').unwrap_or(&line))
+                                .to_string(),
                         ))),
                         Err(_) => opt(None),
                     },
@@ -898,13 +955,16 @@ impl<'a> Interpreter<'a> {
                             Ok(s) => res_ok(Value::String(s)),
                             Err(_) => res_err(format!("file is not valid UTF-8: {path}")),
                         },
-                        Err(_) => res_err(format!("cannot read {path}: No such file or directory")),
+                        Err(e) => res_err(format!("cannot read {path}: {}", io_reason(&e))),
                     }
                 }
             }
             "write_file" | "append_file" => {
                 let path = as_str(&a[0], span)?;
                 let content = as_str(&a[1], span)?;
+                if path.contains('\0') {
+                    return Ok(res_err("path contains NUL".into()));
+                }
                 use std::io::Write;
                 let r = if name == "write_file" {
                     std::fs::write(&path, &content)
@@ -917,10 +977,13 @@ impl<'a> Interpreter<'a> {
                 };
                 match r {
                     Ok(()) => res_ok(Value::Int(content.len() as i64)),
-                    Err(_) => res_err(format!("cannot write {path}: No such file or directory")),
+                    Err(e) => res_err(format!("cannot write {path}: {}", io_reason(&e))),
                 }
             }
-            "file_exists" => Value::Bool(std::path::Path::new(&as_str(&a[0], span)?).exists()),
+            "file_exists" => {
+                let p = as_str(&a[0], span)?;
+                Value::Bool(!p.contains('\0') && std::path::Path::new(&p).exists())
+            }
             n if n.starts_with("option_some_") || n.starts_with("result_ok_") => {
                 if n.starts_with("option") {
                     opt(Some(a[0].clone()))
@@ -1014,7 +1077,52 @@ impl<'a> Interpreter<'a> {
                     span,
                 ))
             }
-        })
+        };
+        // A6: max_string_bytes applies to every string-producing
+        // builtin (join/split/read_file/read_line/...), not only concat.
+        fn over(v: &Value, limit: usize) -> bool {
+            match v {
+                Value::String(s) => s.len() > limit,
+                Value::ListString(l) => l.borrow().iter().any(|s| s.len() > limit),
+                Value::OptionVal(Some(x)) => over(x, limit),
+                Value::ResultVal(Ok(x)) => over(x, limit),
+                _ => false,
+            }
+        }
+        if over(&result, self.limits.max_string_bytes) {
+            // read_file reports limit as Err value, matching native.
+            if name == "read_file" {
+                return Ok(res_err("string size limit exceeded".into()));
+            }
+            return Err(err("OMX-LIMIT-003", "string size limit exceeded", span));
+        }
+        self.alloc_bytes = self.alloc_bytes.saturating_add(value_bytes(&result));
+        Ok(result)
+    }
+}
+fn value_bytes(v: &Value) -> u64 {
+    match v {
+        Value::String(s) => s.len() as u64 + 32,
+        Value::ListInt(l) => (l.borrow().len() as u64) * 8 + 32,
+        Value::ListFloat(l) => (l.borrow().len() as u64) * 8 + 32,
+        Value::ListBool(l) => l.borrow().len() as u64 + 32,
+        Value::ListString(l) => l.borrow().iter().map(|s| s.len() as u64 + 32).sum::<u64>() + 32,
+        Value::MapStringInt(m) => (m.borrow().len() as u64) * 64 + 32,
+        Value::MapStringString(m) => (m.borrow().len() as u64) * 96 + 32,
+        Value::OptionVal(Some(x)) | Value::ResultVal(Ok(x)) => value_bytes(x) + 16,
+        Value::Record(_, f) => f.borrow().iter().map(value_bytes).sum::<u64>() + 32,
+        _ => 16,
+    }
+}
+fn io_reason(e: &std::io::Error) -> &'static str {
+    // A7: canonical errno text shared with native strerror / oracle.
+    use std::io::ErrorKind::*;
+    match e.kind() {
+        NotFound => "No such file or directory",
+        PermissionDenied => "Permission denied",
+        AlreadyExists => "File exists",
+        InvalidInput => "Invalid argument",
+        _ => "I/O error",
     }
 }
 fn n_parse(name: &str, idx: usize, span: Span) -> Result<usize> {

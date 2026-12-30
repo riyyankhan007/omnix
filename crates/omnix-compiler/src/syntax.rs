@@ -325,9 +325,11 @@ fn lex(source: &str, limits: &Limits) -> Result<Vec<Token>> {
     while i < b.len() {
         let span = Span::new(line, col, i);
         let c = b[i] as char;
-        if c.is_whitespace() {
-            let n = source[i..].chars().next().unwrap().len_utf8();
-            adv(&mut i, &mut line, &mut col, n, source);
+        // QA-D9: explicit ASCII whitespace set, identical to oracle.
+        // (byte as char).is_whitespace() misclassifies UTF-8 lead
+        // bytes 0x85/0xA0 as Latin-1 whitespace.
+        if matches!(b[i], b' ' | b'\t' | b'\n' | b'\r' | 0x0B | 0x0C) {
+            adv(&mut i, &mut line, &mut col, 1, source);
             continue;
         }
         if source[i..].starts_with("//") {

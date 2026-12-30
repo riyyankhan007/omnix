@@ -116,3 +116,61 @@ Unconditional G4 exit remains **NO-GO**: exact-SHA CI, PARTIAL rows
 at their owner gates, 1 h stress reconciliation, and founder review
 are outstanding. QA-D10 is closed; DEV-NATIVE-STEP blocks only
 untrusted-code/DoS claims, which must not be made.
+
+## Finalization addendum — 30 Dec 2026 (post-G3-merge candidate)
+
+G3 merged to main (`0e59cac`, founder-authorized exception: macOS
+Python 3.12 check cancelled, 8/9 — verification requirement not
+waived, still to monitor). PR #4 retargeted to main; branch already
+contains G3, no conflict integration needed. This candidate changes
+code, so prior exact-SHA CI 9/9 (`3a7b2db`) does **not** carry over;
+fresh exact-SHA CI required.
+
+Fixed in this candidate (regressions: `crates/omnix-compiler/tests/g4_defects.rs`,
+`tests/test_g4_defects.py`):
+
+- **A6 FIXED (bounded claim)**: interp + oracle cumulative 256 MiB
+  allocation budget (`OMX-LIMIT-003` diagnostic, not host abort);
+  `max_string_bytes` enforced on every string-producing builtin
+  (join/split/read_file/read_line/...) in interp/oracle, and native
+  join/read_file (default 100k; configured limit honored by concat).
+  Native live heap remains 1 GiB budget. Residual: native configured
+  string limit not propagated to join/read; allocation charging is
+  approximate in interpreters.
+- **A7 FIXED (fidelity/parity)**: real errno text in all engines
+  (canonical mapping interp/oracle, `strerror` native), dynamic
+  native messages (no 512 B truncation), native `file_exists` via
+  `stat`/`_stat` (unreadable/directory = true, parity), write NUL
+  rejection interp. Atomic write remains **DEFERRED G5**, no
+  atomicity claim.
+- **A8 FIXED (seeding)**: CSPRNG seed getrandom/arc4random_buf/
+  BCryptGenRandom, ASLR only fallback. Adversarial collision stress
+  still not run; no DoS-resistance claim (UNTRUSTED gate).
+- **B2 FIXED**: verifier allows Array-as-List only for read-only
+  index/len/contains; push/index_set on Array rejected; Array dest
+  only via Copy/list-constructor; Array→List alias dest rejected.
+- **B4 FIXED**: unreachable-block uses must be param or defined
+  earlier in same block.
+- **B6 FIXED (silent-no-op)**: interp central builtin arity/type
+  validation traps `OMX-RUNTIME-003`; missing terminator/block/local
+  guarded, no unwrap/index panics on those paths. Exhaustive
+  panic-proofing remains conditional on CI IR fuzz (see row).
+- **B7 FIXED (cache/temp)**: no shared-temp cache fallback (fresh
+  build in exclusive dir without HOME), cache dir created 0700,
+  symlink/group-other-writable cache rejected, native-endian string
+  length, 64-bit LE host explicitly required, `max_string_bytes`
+  i64-range validated. BE/32-bit remain unsupported by design.
+- **QA-D4 FIXED**: oracle argv sanitized, invalid UTF-8 → `None`.
+- **QA-D6 FIXED**: MIR conversion trim set = space/tab/LF/CR.
+- **QA-D9 FIXED**: Rust lexer explicit ASCII whitespace; oracle
+  string validation at lex time (LEX-002 precedence parity).
+- Declaration validation: verifier rejects duplicate/empty type
+  names, duplicate fields/variants, Unit fields/payloads,
+  out-of-range Record/Enum ids, arity caps, self-referential
+  declarations.
+- `read_line` CR parity: strip one LF then one CR, all engines.
+
+Still open / not claimed: DEV-NATIVE-STEP (native CPU/output
+unbounded; **native execution is not safe for untrusted programs**),
+performance 3/5, atomic write G5, adversarial hash stress,
+exact-SHA CI for this candidate, G3 macOS check monitoring.

@@ -56,18 +56,18 @@ milestone in this file; regressions lower the score in the same change.
 
 ## Evidence scorecard
 
-Updated: G4 candidate (28 Dec 2026). Evidence: docs/G4.md, REPORT.md,
-benchmarks/, differential scripts. CI exact-SHA pending for G4 candidate,
-so portability cannot rise this milestone.
+Updated: G4 finalization candidate (30 Dec 2026). G1/G2/G3 merged
+(G3 exception: macOS Python cancelled, monitored). Prior G4 candidate
+3a7b2db CI 9/9; new candidate needs fresh exact-SHA CI.
 
 | Category | Score | Evidence / gap | Owning gate |
 |---|---:|---|---|
 | Correctness | 3 | 425/425 native differential (G3 corpus) + G4 demos agree Python/MIR/native; G4 corpus expansion pending | G4/G6 |
-| Safety / memory | 3 | Arena model ADR 0003: no manual free, checked bounds/arithmetic; retention-until-exit limitation | G4/G5 |
+| Safety / memory | 3 | Conservative GC ADR 0003 + interior-pointer fix, checked bounds/arithmetic; native fuel absent, untrusted execution unsafe | G5/G6 |
 | Expressiveness | 3 | Records/enums/Option/Result/match/collections/IO; no generics beyond foundational, no modules/closures | G5 |
-| Performance | 4 | Loop 1.18x C with checks on (G3); strings known gap | G4/G5 |
+| Performance | 3 | Scalar near C/Blood; allocation/collections 2-10x behind Blood/C (30 Dec competitive benchmark) | G5 |
 | Footprint | 4 | 16.8KB binary, 1.36ms startup, 1.5MiB RSS (G3 measurements) | — |
-| Portability | 3 | Linux/Windows/macOS native CI green at G3 candidate 25a6e2f; G4 exact-SHA CI pending | G4 |
+| Portability | 3 | Prior G4 3a7b2db CI 9/9; G3 macOS Python exception monitored; new candidate CI pending | G4 |
 | Diagnostics | 4 | Stable OMX codes, spans, JSON, parser recovery | G5 (LSP) |
 | AI assurance | 3 | Evidence/policy/oracle enforced; proof engine not built | G6 |
 | Standard library | 2 | Foundational builtins only; no modules/packages | G5 |

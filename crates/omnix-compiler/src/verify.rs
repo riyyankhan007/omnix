@@ -38,6 +38,92 @@ pub fn verify(p: &MirProgram) -> Result<()> {
     if p.functions.len() > 10_000 {
         return Err(err("function count exceeds IR limit", Span::default()));
     }
+    // Declaration validation for hand-built/deserialized MIR (mirrors
+    // HIR source checks): duplicate names/fields/variants, arity caps,
+    // Unit fields/payloads, out-of-range Record/Enum ids, and direct
+    // or indirect self-referential declarations (print recursion).
+    {
+        if p.structs.len() + p.enums.len() > 1_000 {
+            return Err(err(
+                "type declaration count exceeds IR limit",
+                Span::default(),
+            ));
+        }
+        let mut names = HashSet::new();
+        let ty_ok = |t: Ty| match t {
+            Ty::Record(id) => (id as usize) < p.structs.len(),
+            Ty::Enum(id) => (id as usize) < p.enums.len(),
+            Ty::ArrayInt(0) | Ty::ArrayString(0) => false,
+            _ => true,
+        };
+        for d in &p.structs {
+            if d.name.is_empty() || !names.insert(d.name.as_str()) {
+                return Err(err("duplicate or empty type declaration", d.span));
+            }
+            if d.fields.is_empty() || d.fields.len() > 64 {
+                return Err(err("record must have 1..=64 fields", d.span));
+            }
+            let mut seen = HashSet::new();
+            for (f, ty, span) in &d.fields {
+                if !seen.insert(f.as_str()) || *ty == Ty::Unit || !ty_ok(*ty) {
+                    return Err(err("invalid record field declaration", *span));
+                }
+            }
+        }
+        for d in &p.enums {
+            if d.name.is_empty() || !names.insert(d.name.as_str()) {
+                return Err(err("duplicate or empty type declaration", d.span));
+            }
+            if d.variants.is_empty() || d.variants.len() > 256 {
+                return Err(err("enum must have 1..=256 variants", d.span));
+            }
+            let mut seen = HashSet::new();
+            for (v, payload, span) in &d.variants {
+                if !seen.insert(v.as_str())
+                    || *payload == Some(Ty::Unit)
+                    || payload.map(|t| !ty_ok(t)).unwrap_or(false)
+                {
+                    return Err(err("invalid enum variant declaration", *span));
+                }
+            }
+        }
+        // Cycle check over declaration graph (records + enum payloads).
+        let n = p.structs.len() + p.enums.len();
+        let edges = |i: usize| -> Vec<usize> {
+            let tys: Vec<Ty> = if i < p.structs.len() {
+                p.structs[i].fields.iter().map(|f| f.1).collect()
+            } else {
+                p.enums[i - p.structs.len()]
+                    .variants
+                    .iter()
+                    .filter_map(|v| v.1)
+                    .collect()
+            };
+            tys.iter()
+                .filter_map(|t| match t {
+                    Ty::Record(id) => Some(*id as usize),
+                    Ty::Enum(id) => Some(p.structs.len() + *id as usize),
+                    _ => None,
+                })
+                .collect()
+        };
+        let mut state = vec![0u8; n]; // 0 unvisited 1 in-stack 2 done
+        fn dfs(i: usize, state: &mut [u8], edges: &dyn Fn(usize) -> Vec<usize>) -> bool {
+            state[i] = 1;
+            for j in edges(i) {
+                if state[j] == 1 || (state[j] == 0 && dfs(j, state, edges)) {
+                    return true;
+                }
+            }
+            state[i] = 2;
+            false
+        }
+        for i in 0..n {
+            if state[i] == 0 && dfs(i, &mut state, &edges) {
+                return Err(err("self-referential type declaration", Span::default()));
+            }
+        }
+    }
     // Entry point: exactly fn main() -> Unit (frozen 0.1 semantics).
     let main = p
         .functions
@@ -335,6 +421,21 @@ fn verify_fn(
     let check_use = |id: usize, bi: usize, ii: usize, span: Span| -> Result<()> {
         ty_of(id, span)?;
         if !reachable[bi] {
+            // B4: unreachable blocks get no dominance free pass. A use
+            // there must be a param or defined earlier in the same block;
+            // otherwise malformed MIR could reach codegen with an
+            // undefined local.
+            let ok = f.params.contains(&id)
+                || defs
+                    .get(&id)
+                    .map(|ds| ds.iter().any(|(db, di)| *db == bi && *di < ii))
+                    .unwrap_or(false);
+            if !ok {
+                return Err(err(
+                    format!("use of undefined local %{id} in unreachable block"),
+                    span,
+                ));
+            }
             return Ok(());
         }
         let ds = defs
@@ -485,11 +586,23 @@ fn verify_fn(
                     if args.len() != params.len()
                         || args.iter().zip(&params).any(|(a, t)| {
                             let at = ty_of(*a, ins.span).ok();
-                            // Array locals are list-backed for index/len builtins.
+                            // B2: Array locals are list-backed only for
+                            // read-only index/len/contains builtins. Mutating
+                            // builtins (push/index_set/...) on Array<T,N>
+                            // are rejected so the fixed-length contract
+                            // holds for hand-built/deserialized MIR too.
+                            let read_only = name.starts_with("index_")
+                                && !name.starts_with("index_set")
+                                || name.starts_with("len_")
+                                || name.starts_with("contains_");
                             !(at == Some(*t)
-                                || (at.map(|x| matches!(x, Ty::ArrayInt(_))).unwrap_or(false)
+                                || (read_only
+                                    && at.map(|x| matches!(x, Ty::ArrayInt(_))).unwrap_or(false)
                                     && *t == Ty::ListInt)
-                                || (at.map(|x| matches!(x, Ty::ArrayString(_))).unwrap_or(false)
+                                || (read_only
+                                    && at
+                                        .map(|x| matches!(x, Ty::ArrayString(_)))
+                                        .unwrap_or(false)
                                     && *t == Ty::ListString))
                         })
                     {
@@ -517,13 +630,21 @@ fn verify_fn(
                     None
                 }
             };
+            // B2: Array dest may only be constructed via Copy from the
+            // list-backed literal temp or the empty-list builtin; an
+            // Array value may never be retyped as a mutable List dest.
+            let array_construct = matches!(&ins.kind, InstrKind::Copy(_))
+                || matches!(&ins.kind, InstrKind::Builtin { name, .. }
+                    if name == "list_int" || name == "list_string");
             match (dest_ty, instr_ty) {
                 (Some(d), Some(t))
                     if d != t
-                        && !(matches!(d, Ty::ArrayInt(_)) && t == Ty::ListInt)
-                        && !(matches!(d, Ty::ArrayString(_)) && t == Ty::ListString)
-                        && !(matches!(t, Ty::ArrayInt(_)) && d == Ty::ListInt)
-                        && !(matches!(t, Ty::ArrayString(_)) && d == Ty::ListString) =>
+                        && !(array_construct
+                            && matches!(d, Ty::ArrayInt(_))
+                            && t == Ty::ListInt)
+                        && !(array_construct
+                            && matches!(d, Ty::ArrayString(_))
+                            && t == Ty::ListString) =>
                 {
                     return Err(err("dest type mismatch", ins.span))
                 }

@@ -15,6 +15,12 @@
 #include <string.h>
 #include <math.h>
 #include <errno.h>
+#include <sys/stat.h>
+#if defined(__linux__)
+#include <sys/random.h>
+#elif defined(__APPLE__)
+#include <stdlib.h>
+#endif
 #include <setjmp.h>
 #if defined(__linux__)
 #include <pthread.h>
@@ -25,6 +31,7 @@
 #define _WIN32_WINNT 0x0602 /* GetCurrentThreadStackLimits: Windows 8+ */
 #endif
 #include <windows.h>
+#include <bcrypt.h>
 #endif
 #ifdef _WIN32
 #include <io.h>
@@ -851,9 +858,21 @@ B(range)(uint64_t a,uint64_t b,int64_t line,int64_t col){
     return lv;
 }
 static uint64_t map_seed(void){
+    /* A8: CSPRNG seed (getrandom / arc4random_buf / BCryptGenRandom);
+     * ASLR mix only as last-resort fallback if OS RNG unavailable. */
     static uint64_t seed=0;
-    if(!seed){ seed=(uint64_t)(uintptr_t)&seed^((uint64_t)(uintptr_t)gc_head<<17);
-        seed^=seed>>33; seed*=0xff51afd7ed558ccdULL; seed^=seed>>33; if(!seed)seed=1; }
+    if(!seed){
+#if defined(__linux__)
+        if(getrandom(&seed,sizeof seed,0)!=(ssize_t)sizeof seed) seed=0;
+#elif defined(__APPLE__)
+        arc4random_buf(&seed,sizeof seed);
+#elif defined(_WIN32)
+        if(BCryptGenRandom(NULL,(PUCHAR)&seed,sizeof seed,BCRYPT_USE_SYSTEM_PREFERRED_RNG)!=0) seed=0;
+#endif
+        if(!seed){ seed=(uint64_t)(uintptr_t)&seed^((uint64_t)(uintptr_t)gc_head<<17);
+            seed^=seed>>33; seed*=0xff51afd7ed558ccdULL; seed^=seed>>33; }
+        if(!seed)seed=1;
+    }
     return seed;
 }
 static uint64_t map_hash(const omnix_string*k){
@@ -1006,6 +1025,7 @@ B(str_join)(uint64_t lv,uint64_t sepv,int64_t line,int64_t col){
         total+=part;
         if(i){if(total>UINT64_MAX-sep->len)omnix_trap(3,line,col);total+=sep->len;}
     }
+    if(total>100000)omnix_trap(3,line,col); /* A6 max_string_bytes default */
     omnix_string*out=(omnix_string*)omnix_alloc(omnix_checked_bytes(total,1,sizeof(uint64_t),line,col),line,col);
     out->len=total;uint64_t o=0;
     for(uint64_t i=0;i<l->len;i++){
@@ -1149,16 +1169,20 @@ static int utf8_valid(const char*b,size_t len){
 B(read_file)(uint64_t pv,int64_t line,int64_t col){
     omnix_string*ps=(omnix_string*)(uintptr_t)pv; if(memchr(ps->bytes,0,(size_t)ps->len))return result_err("path contains NUL",K_STRING,line,col); char*path=str_to_c(ps,line,col);
     FILE*f=fopen(path,"rb");
-    if(!f){char msg[512];snprintf(msg,sizeof msg,"cannot read %s: No such file or directory",path);
+    if(!f){int e=errno;size_t ml=strlen(path)+128;char*msg=(char*)omnix_alloc(ml,line,col);
+        snprintf(msg,ml,"cannot read %s: %s",path,strerror(e));
         return result_err(msg,K_STRING,line,col);}
     size_t cap=8192,len=0;char*buf=(char*)omnix_alloc(cap,line,col);size_t r;
     while((r=fread(buf+len,1,cap-len,f))>0){len+=r;
         if(len==cap){if(cap>SIZE_MAX/2)omnix_trap(5,line,col);char*nb=(char*)omnix_alloc(cap*2,line,col);memcpy(nb,buf,len);buf=nb;cap*=2;}}
-    int read_bad=ferror(f);
+    int read_bad=ferror(f); int read_errno=errno;
     fclose(f);
-    if(read_bad){char msg[512];snprintf(msg,sizeof msg,"cannot read %s: No such file or directory",path);
+    if(read_bad){size_t ml=strlen(path)+128;char*msg=(char*)omnix_alloc(ml,line,col);
+        snprintf(msg,ml,"cannot read %s: %s",path,strerror(read_errno?read_errno:EIO));
         return result_err(msg,K_STRING,line,col);}
-    if(!utf8_valid(buf,len)){char msg[512];snprintf(msg,sizeof msg,"file is not valid UTF-8: %s",path);
+    if(len>100000)return result_err("string size limit exceeded",K_STRING,line,col);
+    if(!utf8_valid(buf,len)){size_t ml=strlen(path)+64;char*msg=(char*)omnix_alloc(ml,line,col);
+        snprintf(msg,ml,"file is not valid UTF-8: %s",path);
         return result_err(msg,K_STRING,line,col);}
     return result_ok((uint64_t)(uintptr_t)str_new(buf,len,line,col),K_STRING,line,col);
 }
@@ -1166,11 +1190,14 @@ static uint64_t write_impl(uint64_t pv,uint64_t cv,const char*mode,int64_t line,
     omnix_string*ps=(omnix_string*)(uintptr_t)pv; if(memchr(ps->bytes,0,(size_t)ps->len))return result_err("path contains NUL",K_INT,line,col); char*path=str_to_c(ps,line,col);
     omnix_string*content=(omnix_string*)(uintptr_t)cv;
     FILE*f=fopen(path,mode);
-    if(!f){char msg[512];snprintf(msg,sizeof msg,"cannot write %s: No such file or directory",path);
+    if(!f){int e=errno;size_t ml=strlen(path)+128;char*msg=(char*)omnix_alloc(ml,line,col);
+        snprintf(msg,ml,"cannot write %s: %s",path,strerror(e));
         return result_err(msg,K_INT,line,col);}
     size_t w=fwrite(content->bytes,1,(size_t)content->len,f);
+    int write_errno=errno;
     int bad=fclose(f)!=0||w!=(size_t)content->len;
-    if(bad){char msg[512];snprintf(msg,sizeof msg,"cannot write %s: I/O error",path);
+    if(bad){size_t ml=strlen(path)+128;char*msg=(char*)omnix_alloc(ml,line,col);
+        snprintf(msg,ml,"cannot write %s: %s",path,strerror(write_errno?write_errno:EIO));
         return result_err(msg,K_INT,line,col);}
     return result_ok(content->len,K_INT,line,col);
 }
@@ -1178,7 +1205,14 @@ B(write_file)(uint64_t p,uint64_t c,int64_t line,int64_t col){return write_impl(
 B(append_file)(uint64_t p,uint64_t c,int64_t line,int64_t col){return write_impl(p,c,"ab",line,col);}
 B(file_exists)(uint64_t pv,int64_t line,int64_t col){
     omnix_string*ps=(omnix_string*)(uintptr_t)pv; if(memchr(ps->bytes,0,(size_t)ps->len))return 0; char*path=str_to_c(ps,line,col);
-    FILE*f=fopen(path,"rb");if(f){fclose(f);return 1;}return 0;}
+    /* A7: existence, not readability: unreadable file and directory
+     * both exist, matching interp Path::exists / oracle os.path.exists. */
+#ifdef _WIN32
+    struct _stat st; return _stat(path,&st)==0;
+#else
+    struct stat st; return stat(path,&st)==0;
+#endif
+}
 /* Option/Result constructors: codegen appends payload kind. */
 uint64_t omnix_option_some(uint64_t v,uint64_t kind,int64_t line,int64_t col){return some_of(v,kind,line,col);}
 uint64_t omnix_option_none(uint64_t kind,int64_t line,int64_t col){return none_of(kind,line,col);}
