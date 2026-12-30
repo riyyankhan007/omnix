@@ -184,7 +184,7 @@ pub fn bounds_check_elim(f: &mut OptFn) -> usize {
     for b in &mut f.blocks {
         for ins in &mut b.instrs {
             if let (Some(d), Op::ConstInt(v)) = (ins.dest, &ins.op) {
-                consts.insert(d, v);
+                consts.insert(d, *v);
             } else if let Op::BoundsCheck { index, len } = ins.op {
                 if let Some(&idx_val) = consts.get(&index) {
                     if idx_val >= 0 && idx_val < len {
