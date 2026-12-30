@@ -957,6 +957,29 @@ fn secure_cache_dir(d: &Path) -> bool {
                 .unwrap_or(false)
     }
 }
+/// B7 integrity: FNV-1a digest of cached object bytes, stored in a
+/// sidecar at publish time and verified before reuse. Detects
+/// corruption and pre-planted objects inside an owner-only cache dir;
+/// it is not a signature against an attacker who can already write
+/// the owner's cache directory (that boundary is the 0700 dir check).
+fn cache_digest(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in bytes {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h ^ (bytes.len() as u64).wrapping_mul(0x9e3779b97f4a7c15)
+}
+fn cache_integrity_ok(f: &Path) -> bool {
+    let sidecar = f.with_extension("digest");
+    let Ok(expected) = std::fs::read_to_string(&sidecar) else {
+        return false;
+    };
+    let Ok(bytes) = std::fs::read(f) else {
+        return false;
+    };
+    expected.trim() == format!("{:016x}", cache_digest(&bytes))
+}
 fn trusted_cache_file(f: &Path) -> bool {
     match std::fs::symlink_metadata(f) {
         Ok(m) => {
@@ -1053,6 +1076,11 @@ pub fn build_executable(mir: &MirProgram, out: &Path, opts: &BuildOptions) -> Re
         "runtime-{h:016x}.{}",
         if is_cl { "obj" } else { "o" }
     ));
+    if rt_obj.exists() && trusted_cache_file(&rt_obj) && !cache_integrity_ok(&rt_obj) {
+        // Corrupt/stale cached object: drop it and rebuild into cache.
+        let _ = std::fs::remove_file(&rt_obj);
+        let _ = std::fs::remove_file(rt_obj.with_extension("digest"));
+    }
     let rt_obj = if rt_obj.exists() && !trusted_cache_file(&rt_obj) {
         dir.join(if is_cl { "runtime.obj" } else { "runtime.o" })
     } else {
@@ -1095,6 +1123,13 @@ pub fn build_executable(mir: &MirProgram, out: &Path, opts: &BuildOptions) -> Re
         if std::fs::rename(&tmp_obj, &rt_obj).is_err() && !rt_obj.exists() {
             std::fs::copy(&tmp_obj, &rt_obj).map_err(|e| err(e.to_string()))?;
         }
+        // B7: publish integrity sidecar for the cached object.
+        if let Ok(bytes) = std::fs::read(&rt_obj) {
+            let _ = std::fs::write(
+                rt_obj.with_extension("digest"),
+                format!("{:016x}\n", cache_digest(&bytes)),
+            );
+        }
     }
     let mut cmd = std::process::Command::new(&cc);
     if is_cl {
@@ -1104,6 +1139,9 @@ pub fn build_executable(mir: &MirProgram, out: &Path, opts: &BuildOptions) -> Re
             .arg(&rt_obj)
             .arg("/link")
             .arg("/OPT:REF")
+            // runtime.c map_seed uses BCryptGenRandom (A8 CSPRNG);
+            // without bcrypt.lib the Windows link fails LNK2019.
+            .arg("bcrypt.lib")
             .arg(format!("/OUT:{}", out.display()));
     } else {
         cmd.arg("-O2")
@@ -1117,6 +1155,10 @@ pub fn build_executable(mir: &MirProgram, out: &Path, opts: &BuildOptions) -> Re
             cmd.arg("-Wl,--gc-sections");
         }
         cmd.arg("-lm");
+        if cfg!(windows) {
+            // gcc/clang Windows drivers: BCryptGenRandom lives in bcrypt.
+            cmd.arg("-lbcrypt");
+        }
     }
     let output = cmd.output().map_err(|e| err(format!("linker {cc}: {e}")))?;
     let _ = std::fs::remove_dir_all(&dir);

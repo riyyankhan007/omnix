@@ -452,6 +452,56 @@ fn verify_fn(
         }
         Ok(())
     };
+    // B2 known-length analysis: a List temp's length is known only if
+    // constructed by list_int/list_string (0) then push_* in program
+    // order, or copied from a known-length temp. Any other builtin
+    // taking the list as an argument invalidates knowledge (mutation
+    // or escape), except read-only index/len/contains.
+    let mut known_len: HashMap<usize, usize> = HashMap::new();
+    // (block, instr) of Array constructions whose length is proven at
+    // that program point; later pushes through an alias cannot
+    // retroactively change the snapshot.
+    let mut array_len_ok: std::collections::HashSet<(usize, usize)> =
+        std::collections::HashSet::new();
+    for (bi, b) in f.blocks.iter().enumerate() {
+        for (ii, ins) in b.instrs.iter().enumerate() {
+            match &ins.kind {
+                InstrKind::Builtin { name, args } => {
+                    if name == "list_int" || name == "list_string" {
+                        if let Some(d) = ins.dest {
+                            known_len.insert(d, 0);
+                        }
+                    } else if name.starts_with("push_") {
+                        if let Some(a) = args.first() {
+                            if let Some(v) = known_len.get_mut(a) {
+                                *v += 1;
+                            }
+                        }
+                    } else if !(name.starts_with("index_") && !name.starts_with("index_set")
+                        || name.starts_with("len_")
+                        || name.starts_with("contains_"))
+                    {
+                        for a in args {
+                            known_len.remove(a);
+                        }
+                    }
+                }
+                InstrKind::Copy(src) => {
+                    if let (Some(d), Some(v)) = (ins.dest, known_len.get(src).copied()) {
+                        known_len.insert(d, v);
+                        let dest_n = match f.locals.get(d).map(|l| l.ty) {
+                            Some(Ty::ArrayInt(n)) | Some(Ty::ArrayString(n)) => Some(n as usize),
+                            _ => None,
+                        };
+                        if dest_n == Some(v) {
+                            array_len_ok.insert((bi, ii));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
     let mut has_output = false;
     for (bi, b) in f.blocks.iter().enumerate() {
         for (ii, ins) in b.instrs.iter().enumerate() {
@@ -630,12 +680,14 @@ fn verify_fn(
                     None
                 }
             };
-            // B2: Array dest may only be constructed via Copy from the
-            // list-backed literal temp or the empty-list builtin; an
-            // Array value may never be retyped as a mutable List dest.
-            let array_construct = matches!(&ins.kind, InstrKind::Copy(_))
-                || matches!(&ins.kind, InstrKind::Builtin { name, .. }
-                    if name == "list_int" || name == "list_string");
+            // B2: Array dest may only be constructed via Copy from a
+            // list temp of proven exact length N (literal construction),
+            // or Copy from an Array of the same N (exact type match,
+            // handled by d == t). Empty-list construction of Array<T,N>
+            // (N > 0) and unknown-length lists are rejected; an Array
+            // value may never be retyped as a mutable List dest.
+            let array_construct =
+                matches!(&ins.kind, InstrKind::Copy(_)) && array_len_ok.contains(&(bi, ii));
             match (dest_ty, instr_ty) {
                 (Some(d), Some(t))
                     if d != t

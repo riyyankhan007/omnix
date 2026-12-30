@@ -189,3 +189,84 @@ fn decl_validation_rejects_self_reference() {
     });
     assert!(verify::verify(&m).is_err());
 }
+
+#[test]
+fn b2_array_wrong_length_construction_rejected() {
+    // Source-level: literal length must equal N.
+    assert!(compile(
+        "fn main(){let a: Array<Int,3> = [1,2];print(a[0]);}",
+        &Limits::default()
+    )
+    .is_err());
+    // Hand-built MIR: Copy a 1-element list temp into Array<Int,2>.
+    let (_, mut m) = compile(
+        "fn main(){let a: Array<Int,2> = [1,2];print(a[0]);}",
+        &Limits::default(),
+    )
+    .unwrap();
+    assert!(verify::verify(&m).is_ok(), "exact-length literal verifies");
+    // Remove one push_int: known length becomes 1 != 2.
+    let mut removed = false;
+    for b in &mut m.functions[0].blocks {
+        if let Some(pos) = b
+            .instrs
+            .iter()
+            .position(|i| matches!(&i.kind, InstrKind::Builtin { name, .. } if name == "push_int"))
+        {
+            b.instrs.remove(pos);
+            removed = true;
+            break;
+        }
+    }
+    assert!(removed);
+    assert!(
+        verify::verify(&m).is_err(),
+        "wrong-length Array construction must reject"
+    );
+}
+
+#[test]
+fn malformed_mir_negative_cases() {
+    // Goto target out of range.
+    let mut m = base();
+    m.functions[0].blocks[0].term = Some(Terminator::Goto(99));
+    assert!(verify::verify(&m).is_err());
+    // Dest local out of range.
+    let mut m = base();
+    let span = m.functions[0].span;
+    m.functions[0].blocks[0].instrs.insert(
+        0,
+        Instr {
+            dest: Some(999),
+            kind: InstrKind::Const(Value::Int(1)),
+            span,
+        },
+    );
+    assert!(verify::verify(&m).is_err());
+    // Heap constant in MIR.
+    let mut m = base();
+    let span = m.functions[0].span;
+    let d = m.functions[0].locals.len();
+    m.functions[0].locals.push(MirLocal {
+        name: "h".into(),
+        ty: Ty::ListInt,
+        mutable: false,
+        param: false,
+        temp: true,
+    });
+    m.functions[0].blocks[0].instrs.insert(
+        0,
+        Instr {
+            dest: Some(d),
+            kind: InstrKind::Const(Value::ListInt(std::rc::Rc::new(std::cell::RefCell::new(
+                vec![1],
+            )))),
+            span,
+        },
+    );
+    assert!(verify::verify(&m).is_err());
+    // Missing terminator.
+    let mut m = base();
+    m.functions[0].blocks[0].term = None;
+    assert!(verify::verify(&m).is_err());
+}

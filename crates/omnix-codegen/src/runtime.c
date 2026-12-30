@@ -32,6 +32,9 @@
 #endif
 #include <windows.h>
 #include <bcrypt.h>
+#if defined(_MSC_VER)
+#pragma comment(lib, "bcrypt.lib") /* BCryptGenRandom in map_seed */
+#endif
 #endif
 #ifdef _WIN32
 #include <io.h>
