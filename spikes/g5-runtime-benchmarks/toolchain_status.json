@@ -1,0 +1,16 @@
+{
+  "platform": "Windows-10-10.0.26300-SP0",
+  "machine": "AMD64",
+  "python": "3.11.4",
+  "toolchains": {
+    "rustc": null,
+    "cargo": null,
+    "gcc": null,
+    "clang": null,
+    "go": null,
+    "blood": null,
+    "omnix-rs": null,
+    "python3": "C:\\Users\\91911\\AppData\\Local\\Microsoft\\WindowsApps\\python3.EXE",
+    "python": "C:\\Python311\\python.EXE"
+  }
+}

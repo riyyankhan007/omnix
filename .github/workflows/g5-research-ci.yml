@@ -1,0 +1,72 @@
+# Dedicated CI workflow for Gemini G5 isolated memory runtime & optimization spikes.
+# Does NOT touch or interfere with Muse's G4 Conformance workflow (ci.yml).
+name: G5 Research CI
+
+on:
+  push:
+    branches: [gemini/g5-memory-runtime]
+  pull_request:
+    paths:
+      - 'spikes/g5-runtime/**'
+      - 'spikes/g5-optimization/**'
+      - 'spikes/g5-runtime-benchmarks/**'
+      - '.github/workflows/g5-research-ci.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust-spikes:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Check & clippy -D warnings (g5-runtime)
+        run: |
+          cargo check --manifest-path spikes/g5-runtime/Cargo.toml --all-targets
+          cargo clippy --manifest-path spikes/g5-runtime/Cargo.toml --all-targets -- -D warnings
+      - name: Check & clippy -D warnings (g5-optimization)
+        run: |
+          cargo check --manifest-path spikes/g5-optimization/Cargo.toml --all-targets
+          cargo clippy --manifest-path spikes/g5-optimization/Cargo.toml --all-targets -- -D warnings
+      - name: Test debug (g5-runtime & g5-optimization)
+        run: |
+          cargo test --manifest-path spikes/g5-runtime/Cargo.toml -- --nocapture
+          cargo test --manifest-path spikes/g5-optimization/Cargo.toml -- --nocapture
+      - name: Test release (g5-runtime & g5-optimization)
+        run: |
+          cargo test --release --manifest-path spikes/g5-runtime/Cargo.toml -- --nocapture
+          cargo test --release --manifest-path spikes/g5-optimization/Cargo.toml -- --nocapture
+      - name: Format check (g5-runtime & g5-optimization)
+        run: |
+          cargo fmt --manifest-path spikes/g5-runtime/Cargo.toml -- --check
+          cargo fmt --manifest-path spikes/g5-optimization/Cargo.toml -- --check
+      - name: Python structural harness check
+        run: |
+          python spikes/g5-runtime-benchmarks/bench_harness.py
+          python spikes/g5-runtime-benchmarks/run_local_model_bench.py
+
+  miri:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri
+      - name: Run Miri on g5-runtime
+        run: cargo +nightly miri test --manifest-path spikes/g5-runtime/Cargo.toml
+      - name: Run Miri on g5-optimization
+        run: cargo +nightly miri test --manifest-path spikes/g5-optimization/Cargo.toml

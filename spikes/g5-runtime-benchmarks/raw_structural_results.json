@@ -1,0 +1,185 @@
+{
+  "note": "Structural accounting & Python harness self-test. NOT native C/Rust/Blood timing claims.",
+  "toolchains": {
+    "rustc": null,
+    "cargo": null,
+    "gcc": null,
+    "clang": null,
+    "go": null,
+    "blood": null,
+    "omnix-rs": null,
+    "python3": "C:\\Users\\91911\\AppData\\Local\\Microsoft\\WindowsApps\\python3.EXE",
+    "python": "C:\\Python311\\python.EXE"
+  },
+  "strings": {
+    "n": 10000,
+    "rows": [
+      {
+        "layout": "g4_heap_32B_hdr",
+        "input_len": 9,
+        "heap_allocs_per_str": 1,
+        "heap_allocs_total": 10000,
+        "bytes_per_str": 57,
+        "total_bytes": 570000
+      },
+      {
+        "layout": "sso_16B",
+        "input_len": 9,
+        "heap_allocs_per_str": 0,
+        "heap_allocs_total": 0,
+        "bytes_per_str": 16,
+        "total_bytes": 160000
+      },
+      {
+        "layout": "sso_24B",
+        "input_len": 9,
+        "heap_allocs_per_str": 0,
+        "heap_allocs_total": 0,
+        "bytes_per_str": 24,
+        "total_bytes": 240000
+      },
+      {
+        "layout": "sso_32B_cached_hash",
+        "input_len": 9,
+        "heap_allocs_per_str": 0,
+        "heap_allocs_total": 0,
+        "bytes_per_str": 32,
+        "total_bytes": 320000
+      },
+      {
+        "layout": "g4_heap_32B_hdr",
+        "input_len": 20,
+        "heap_allocs_per_str": 1,
+        "heap_allocs_total": 10000,
+        "bytes_per_str": 68,
+        "total_bytes": 680000
+      },
+      {
+        "layout": "sso_16B",
+        "input_len": 20,
+        "heap_allocs_per_str": 1,
+        "heap_allocs_total": 10000,
+        "bytes_per_str": 44,
+        "total_bytes": 440000
+      },
+      {
+        "layout": "sso_24B",
+        "input_len": 20,
+        "heap_allocs_per_str": 0,
+        "heap_allocs_total": 0,
+        "bytes_per_str": 24,
+        "total_bytes": 240000
+      },
+      {
+        "layout": "sso_32B_cached_hash",
+        "input_len": 20,
+        "heap_allocs_per_str": 0,
+        "heap_allocs_total": 0,
+        "bytes_per_str": 32,
+        "total_bytes": 320000
+      },
+      {
+        "layout": "g4_heap_32B_hdr",
+        "input_len": 64,
+        "heap_allocs_per_str": 1,
+        "heap_allocs_total": 10000,
+        "bytes_per_str": 112,
+        "total_bytes": 1120000
+      },
+      {
+        "layout": "sso_16B",
+        "input_len": 64,
+        "heap_allocs_per_str": 1,
+        "heap_allocs_total": 10000,
+        "bytes_per_str": 88,
+        "total_bytes": 880000
+      },
+      {
+        "layout": "sso_24B",
+        "input_len": 64,
+        "heap_allocs_per_str": 1,
+        "heap_allocs_total": 10000,
+        "bytes_per_str": 96,
+        "total_bytes": 960000
+      },
+      {
+        "layout": "sso_32B_cached_hash",
+        "input_len": 64,
+        "heap_allocs_per_str": 1,
+        "heap_allocs_total": 10000,
+        "bytes_per_str": 104,
+        "total_bytes": 1040000
+      }
+    ]
+  },
+  "region_vs_g4": {
+    "items": 2000,
+    "obj_size": 64,
+    "g4_per_object_allocs": 2000,
+    "g4_per_object_bytes_incl_header": 192000,
+    "region_chunk_allocs": 2,
+    "region_total_payload_bytes": 128000,
+    "alloc_count_reduction_ratio": 1000.0
+  },
+  "map_remove": {
+    "entries": 2000,
+    "slot_cap": 4096,
+    "g4_reindex_remove_allocs": 2000,
+    "g4_reindex_remove_bytes": 65536000,
+    "g5_flatmap_remove_allocs": 0,
+    "g5_flatmap_remove_bytes": 0
+  },
+  "harness_statistical_selftest": {
+    "n": 35,
+    "median": 408.3,
+    "mean": 433.9686,
+    "iqr": 35.8,
+    "mad": 16.2,
+    "ci95_median": [
+      393.8,
+      419.3
+    ],
+    "min": 374.6,
+    "max": 794.4,
+    "raw": [
+      383.6,
+      382.6,
+      382.5,
+      389.8,
+      387.7,
+      378.7,
+      738.8,
+      794.4,
+      570.9,
+      386.5,
+      374.6,
+      379.4,
+      377.7,
+      378.8,
+      400.4,
+      403.8,
+      398.3,
+      409.3,
+      393.8,
+      408.3,
+      405.4,
+      409.9,
+      565.1,
+      415.7,
+      400.6,
+      416.6,
+      422.6,
+      422.3,
+      484.1,
+      419.9,
+      419.8,
+      414.1,
+      429.1,
+      419.3,
+      424.5
+    ],
+    "tail_n": 1200,
+    "p95": 0.2,
+    "p99": 0.2
+  }
+}
