@@ -1,0 +1,46 @@
+[
+  {
+    "case": "collection capability after a move",
+    "source": "ee98b1c replay",
+    "original": "init z;move z x.a;push x.a;drop x.a;ok",
+    "old": "TYPE 2",
+    "current": "OK 0",
+    "reason": "The old move was legal but an operation on the same resource became illegal after relocation. Legacy leaf slots now share collection capabilities."
+  },
+  {
+    "case": "loan name reused",
+    "source": "ee98b1c replay",
+    "original": "share a p;end a;share a p;use a;end a;ok",
+    "old": "OK 0",
+    "current": "OK 0",
+    "reason": "The old syntax denotes the newest binding only. No old handle can be expressed."
+  },
+  {
+    "case": "stale handle after rebinding",
+    "source": "typed semantic witness",
+    "original": "v2 arg p Int|share a@1 p;end a@1;share a@2 p;use a@1;end a@2;ok",
+    "current": "EXPIRED 3",
+    "reason": "An old handle cannot access the new binding."
+  },
+  {
+    "case": "collection versus nominal owned field",
+    "source": "typed semantic witness",
+    "original": "v2 let bag ListInt;let slot Resource|init bag;move bag slot;drop slot;ok",
+    "current": "TYPE 1",
+    "reason": "Equal storage size or a common cleanup class is insufficient for a transfer."
+  },
+  {
+    "case": "unwind leak",
+    "source": "typed semantic witness",
+    "original": "v2 let fd Resource|init fd;raise 4;drop fd;ok;err",
+    "current": "LEAK 4",
+    "reason": "Cleanup on the success edge leaves the exception edge with an obligation."
+  },
+  {
+    "case": "scope reset with live alias",
+    "source": "typed semantic witness",
+    "original": "v2 let x Resource|open scope;alloc x;share loan@1 x;close scope;end loan@1;ok",
+    "current": "ALIAS 3",
+    "reason": "Reset cannot precede the final loan end even when all resources are dropped together."
+  }
+]

@@ -1,0 +1,42 @@
+rustc 1.101.0 (4fe83d837 2026-12-22)
+3.11.4 (tags/v3.11.4:d2340ef, Jun  7 2023, 05:45:37) [MSC v.1934 64 bit (AMD64)]
+regressions 161 positive 49
+artifact replay, tampering, freshness and diagnostic checks passed
+malformed and budget checks 2206
+model 50731 2000 accepted 1001 rejected 999 mismatches 0
+regressions 161 positive 49
+artifact replay, tampering, freshness and diagnostic checks passed
+malformed and budget checks 2206
+model 89012 3000 accepted 1447 rejected 1553 mismatches 0
+archived semantic witnesses 6
+Phase 2 cases 55 positive 11
+boundary checks 9
+typed artifact replay and tamper checks passed
+MIR comparisons 4 matched, 5 unsupported or invalid rejected
+CFG seed 51731 graphs 1200 accepted 587 rejected 613 mismatches 0
+CFG seed 89512 graphs 1200 accepted 606 rejected 594 mismatches 0
+distinct CFG inputs across both seeds 2387
+Runtime input 845f8e212be67146d1b3b9fcee65af182b945995 unmodified
+layout seed 7123 inputs 1000 accepted 390 rejected 610 mismatches 0
+layout seed 98341 inputs 1000 accepted 393 rejected 607 mismatches 0
+distinct layout programs 2000
+G4 MIR -> typed verifier -> Gemini runtime: 8 output matches, 4 unsupported rejected
+trace OK allocations=1 moves=1 edits=1 regions=0 drops=[1]
+trace OK allocations=1 moves=1 edits=0 regions=1 drops=[1]
+trace OK allocations=3 moves=0 edits=0 regions=2 drops=[3, 2, 1]
+trace ERR allocations=2 moves=0 edits=0 regions=2 drops=[1, 2]
+trace OK allocations=2 moves=0 edits=0 regions=0 drops=[1, 2]
+trace OK allocations=2 moves=0 edits=0 regions=1 drops=[2, 1]
+trace ERR allocations=2 moves=0 edits=0 regions=1 drops=[2, 1]
+trace ALLOC allocations=2 moves=0 edits=0 regions=1 drops=[2, 1]
+9 lifecycle paths including nested trap, 4 rejection-before-run and 5 typed negatives
+explicit ["one"]
+declaration_order ["first", "second"]
+partial_error ["first", "outer"]
+partial_move ["second", "first"]
+reinit ["first", "new", "second"]
+early ["inner", "outer"]
+normal ["inner", "after", "outer"]
+regions ["inner2", "inner1", "outer2", "outer1"]
+cleanup_failure ["first", "second", "outer"]
+9 lifecycle traces matched including expected caught cleanup panic
