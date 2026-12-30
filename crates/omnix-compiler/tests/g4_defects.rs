@@ -138,12 +138,19 @@ fn a6_string_limit_join_and_read() {
 
 #[test]
 fn a7_io_errno_and_exists() {
-    let out = run(
-        "fn main(){match read_file(\"/nonexistent-omnix-dir/x\"){Ok(s)=>{print(s);}Err(e)=>{print(e);}}print(file_exists(\"/tmp\"));print(file_exists(\"/nonexistent-omnix-dir\"));}",
-        &Limits::default(),
-        100000,
-    )
-    .unwrap();
+    // Portable fixture: a real temp dir (exists) and a missing child of
+    // it. Hardcoding "/tmp" fails on Windows, where it does not exist.
+    // Forward slashes are accepted by Windows file APIs and need no
+    // escaping inside an Omnix string literal.
+    let dir = std::env::temp_dir().join(format!("omnix-g4-a7-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let existing = dir.to_string_lossy().replace('\\', "/");
+    let missing = format!("{existing}/nonexistent-omnix-dir");
+    let src = format!(
+        "fn main(){{match read_file(\"{missing}/x\"){{Ok(s)=>{{print(s);}}Err(e)=>{{print(e);}}}}print(file_exists(\"{existing}\"));print(file_exists(\"{missing}\"));}}"
+    );
+    let out = run(&src, &Limits::default(), 100000).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
     assert!(out[0].contains("No such file or directory"), "{out:?}");
     assert_eq!(out[1], "true");
     assert_eq!(out[2], "false");

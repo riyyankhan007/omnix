@@ -1,3 +1,5 @@
+import pathlib
+import tempfile
 import unittest
 from omnix.core import run, OmnixError
 
@@ -19,8 +21,17 @@ class G4Defects(unittest.TestCase):
             out('fn main(){let x="a\x01b";print(x);}')
         self.assertEqual(cm.exception.diagnostic.code, 'OMX-LEX-002')
     def test_a7_errno_and_exists(self):
-        src='fn main(){match read_file("/nonexistent-omnix-dir/x"){Ok(s)=>{print(s);}Err(e)=>{print(e);}}print(file_exists("/tmp"));print(file_exists("/nonexistent-omnix-dir"));}'
-        r=out(src)
+        # Portable fixture: a real temp dir (exists) and a missing child
+        # of it. Hardcoding "/tmp" fails on Windows, where it does not
+        # exist. Forward slashes are accepted by Windows file APIs and
+        # need no escaping inside an Omnix string literal.
+        with tempfile.TemporaryDirectory() as td:
+            existing = pathlib.Path(td).as_posix()
+            missing = (pathlib.Path(td) / 'nonexistent-omnix-dir').as_posix()
+            src=('fn main(){match read_file("%s/x"){Ok(s)=>{print(s);}'
+                 'Err(e)=>{print(e);}}print(file_exists("%s"));'
+                 'print(file_exists("%s"));}') % (missing, existing, missing)
+            r=out(src)
         self.assertIn('No such file or directory', r[0])
         self.assertEqual(r[1:], ['true','false'])
     def test_a6_join_limit(self):
