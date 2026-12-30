@@ -160,10 +160,10 @@ pub fn homing_copy_elision(f: &mut OptFn) -> usize {
     for b in &mut f.blocks {
         let mut i = 0;
         while i + 1 < b.instrs.len() {
-            let next_is_copy_of_cur = match (b.instrs[i].dest, &b.instrs[i + 1].op) {
-                (Some(cur_d), Op::Copy(src)) if *src == cur_d => true,
-                _ => false,
-            };
+            let next_is_copy_of_cur = matches!(
+                (b.instrs[i].dest, &b.instrs[i + 1].op),
+                (Some(cur_d), Op::Copy(src)) if *src == cur_d
+            );
             if next_is_copy_of_cur {
                 let target_dest = b.instrs[i + 1].dest;
                 b.instrs[i].dest = target_dest;
