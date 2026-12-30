@@ -1,8 +1,17 @@
-//! String representation prototypes for G5 ABI evaluation:
+//! String representation prototypes for G5 ABI evaluation.
+//!
+//! IMPORTANT: `Sso16`, `Sso24`, and `Sso32` below are **safe Rust tagged-enum
+//! prototypes**, NOT frozen packed C-ABI layouts. On 64-bit targets, enum
+//! discriminant + alignment padding makes `std::mem::size_of` larger than the
+//! type name (measured explicitly in `runtime_tests.rs`). A future packed C-ABI
+//! layout must be prototyped with niche-tagged pointers/unions and verified
+//! with compile-time size assertions before freezing ABI v3.
+//!
+//! Prototypes included:
 //! - `G4HeapString` (header accounting: 32 B GC header + 8 B length + payload)
-//! - `Sso16` (16-byte layout, max 15 inline UTF-8 bytes)
-//! - `Sso24` (24-byte layout, max 23 inline UTF-8 bytes — Blood-style candidate)
-//! - `Sso32` (32-byte layout, max 23 inline UTF-8 bytes + cached hash/flags)
+//! - `Sso16` (inline capacity: 15 UTF-8 bytes)
+//! - `Sso24` (inline capacity: 23 UTF-8 bytes — Blood-style capacity target)
+//! - `Sso32` (inline capacity: 23 UTF-8 bytes + cached 64-bit hash)
 //! - `StrView<'a>` (borrowed UTF-8 slice)
 //! - `StrBuilder` (geometric growth + destination-in-place construction)
 

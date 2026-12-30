@@ -173,3 +173,63 @@ fn rc_arc_weak_and_contract_selection() {
     let _o = Owned::try_new(123u64, &ledger, 1024).unwrap();
     assert_eq!(ledger.snapshot().live_bytes, 8);
 }
+
+#[test]
+fn report_actual_compiler_measured_layouts_and_std_rc_parity() {
+    // Print real compiler-measured sizes (never assume type name == size_of!).
+    println!("size_of::<G4HeapString>() = {}", std::mem::size_of::<G4HeapString>());
+    println!("size_of::<Sso16>() = {}", std::mem::size_of::<Sso16>());
+    println!("size_of::<Sso24>() = {}", std::mem::size_of::<Sso24>());
+    println!("size_of::<Sso32>() = {}", std::mem::size_of::<Sso32>());
+    println!("size_of::<StrView<'_>>() = {}", std::mem::size_of::<StrView<'_>>());
+    println!("size_of::<Region>() = {}", std::mem::size_of::<Region>());
+    println!("size_of::<LocalRc<u64>>() = {}", std::mem::size_of::<LocalRc<u64>>());
+    println!("size_of::<SharedArc<u64>>() = {}", std::mem::size_of::<SharedArc<u64>>());
+
+    // Side-by-side behavioral parity against std::rc::Rc and std::sync::Arc.
+    let std_rc = Rc::new(String::from("parity"));
+    let std_weak = Rc::downgrade(&std_rc);
+    let custom_rc = LocalRc::new(String::from("parity"));
+    let custom_weak = custom_rc.downgrade().unwrap();
+    assert_eq!(std_rc.as_str(), custom_rc.as_ref().as_str());
+    assert_eq!(Rc::strong_count(&std_rc), custom_rc.strong_count());
+    drop(std_rc);
+    drop(custom_rc);
+    assert!(std_weak.upgrade().is_none());
+    assert!(custom_weak.upgrade().is_none());
+
+    let std_arc = std::sync::Arc::new(99u64);
+    let std_aweak = std::sync::Arc::downgrade(&std_arc);
+    let custom_arc = SharedArc::new(99u64);
+    let custom_aweak = custom_arc.downgrade().unwrap();
+    assert_eq!(*std_arc, *custom_arc.as_ref());
+    assert_eq!(std::sync::Arc::strong_count(&std_arc), custom_arc.strong_count());
+    drop(std_arc);
+    drop(custom_arc);
+    assert!(std_aweak.upgrade().is_none());
+    assert!(custom_aweak.upgrade().is_none());
+}
+
+#[test]
+fn region_reset_runs_lifo_destructors_and_reuses_chunk() {
+    let order = Rc::new(RefCell::new(Vec::new()));
+    struct DropId(usize, Rc<RefCell<Vec<usize>>>);
+    impl Drop for DropId {
+        fn drop(&mut self) {
+            self.1.borrow_mut().push(self.0);
+        }
+    }
+    let mut r = Region::with_chunk_size(256, 4096);
+    r.alloc_with_drop(DropId(1, order.clone())).unwrap();
+    r.alloc_with_drop(DropId(2, order.clone())).unwrap();
+    let chunks_before = r.chunk_bytes_total();
+    r.reset();
+    assert_eq!(*order.borrow(), vec![2, 1]);
+    assert_eq!(r.allocated_bytes(), 0);
+    assert_eq!(r.drop_entries_len(), 0);
+    assert_eq!(r.chunk_bytes_total(), chunks_before);
+    // Reuse existing chunk without allocating new slab.
+    let x = r.alloc_plain(7u64).unwrap();
+    assert_eq!(*x, 7);
+    assert_eq!(r.chunk_bytes_total(), chunks_before);
+}

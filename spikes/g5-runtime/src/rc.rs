@@ -151,22 +151,38 @@ impl<T> SharedArc<T> {
 
     pub fn try_clone(&self) -> Result<Self, RuntimeError> {
         let inner = unsafe { self.ptr.as_ref() };
-        let prev = inner.strong.fetch_add(1, Ordering::Relaxed);
-        if prev == usize::MAX {
-            inner.strong.fetch_sub(1, Ordering::Relaxed);
-            return Err(RuntimeError::RcOverflow);
+        // Use a CAS loop so a racing thread can NEVER observe a wrapped `strong == 0`
+        // (unlike `fetch_add` followed by rollback).
+        let mut cur = inner.strong.load(Ordering::Relaxed);
+        loop {
+            let next = cur.checked_add(1).ok_or(RuntimeError::RcOverflow)?;
+            match inner.strong.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Ok(Self { ptr: self.ptr }),
+                Err(actual) => cur = actual,
+            }
         }
-        Ok(Self { ptr: self.ptr })
     }
 
     pub fn downgrade(&self) -> Result<SharedWeak<T>, RuntimeError> {
         let inner = unsafe { self.ptr.as_ref() };
-        let prev = inner.weak.fetch_add(1, Ordering::Relaxed);
-        if prev == usize::MAX {
-            inner.weak.fetch_sub(1, Ordering::Relaxed);
-            return Err(RuntimeError::RcOverflow);
+        let mut cur = inner.weak.load(Ordering::Relaxed);
+        loop {
+            let next = cur.checked_add(1).ok_or(RuntimeError::RcOverflow)?;
+            match inner.weak.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Ok(SharedWeak { ptr: self.ptr }),
+                Err(actual) => cur = actual,
+            }
         }
-        Ok(SharedWeak { ptr: self.ptr })
     }
 
     pub fn as_ref(&self) -> &T {

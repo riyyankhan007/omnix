@@ -84,3 +84,89 @@ fn overflow_trap_never_folded_away() {
     assert_eq!(before.trap, after.trap);
     assert_eq!(before.stdout, after.stdout);
 }
+
+#[test]
+fn div_zero_bounds_and_effect_order_preserved() {
+    let mut divz = OptProgram {
+        fns: vec![OptFn {
+            name: "main".into(),
+            params: vec![],
+            blocks: vec![Block {
+                instrs: vec![
+                    Instr { dest: Some(0), op: Op::ConstInt(10), span_id: 1 },
+                    Instr { dest: Some(1), op: Op::ConstInt(0), span_id: 2 },
+                    Instr { dest: None, op: Op::Print(0), span_id: 3 },
+                    Instr { dest: Some(2), op: Op::CheckedDiv(0, 1), span_id: 4 },
+                    Instr { dest: None, op: Op::Print(2), span_id: 5 },
+                ],
+                term: Term::Return(None),
+            }],
+        }],
+    };
+    let b = run(&divz);
+    let _ = run_all(&mut divz);
+    let a = run(&divz);
+    assert_eq!(b.stdout, vec!["10"]);
+    assert_eq!(b.stdout, a.stdout);
+    assert_eq!(b.trap, a.trap);
+
+    let mut oob = OptProgram {
+        fns: vec![OptFn {
+            name: "main".into(),
+            params: vec![],
+            blocks: vec![Block {
+                instrs: vec![
+                    Instr { dest: Some(0), op: Op::ConstInt(5), span_id: 1 },
+                    Instr { dest: None, op: Op::BoundsCheck { index: 0, len: 3 }, span_id: 2 },
+                    Instr { dest: None, op: Op::Print(0), span_id: 3 },
+                ],
+                term: Term::Return(None),
+            }],
+        }],
+    };
+    let bo = run(&oob);
+    let _ = run_all(&mut oob);
+    let ao = run(&oob);
+    assert_eq!(bo.trap, ao.trap);
+    assert_eq!(bo.bounds_checks, 1);
+    assert_eq!(ao.bounds_checks, 1); // Out-of-bounds check NOT eliminated!
+}
+
+#[test]
+fn branch_and_drop_order_preserved() {
+    let mut prog = OptProgram {
+        fns: vec![OptFn {
+            name: "main".into(),
+            params: vec![],
+            blocks: vec![
+                Block {
+                    instrs: vec![
+                        Instr { dest: Some(0), op: Op::ConstBool(true), span_id: 1 },
+                        Instr { dest: Some(1), op: Op::ConstInt(1), span_id: 2 },
+                        Instr { dest: Some(2), op: Op::ConstInt(2), span_id: 3 },
+                    ],
+                    term: Term::Branch { cond: 0, yes: 1, no: 2 },
+                },
+                Block {
+                    instrs: vec![
+                        Instr { dest: None, op: Op::Print(1), span_id: 4 },
+                        Instr { dest: None, op: Op::Drop(2), span_id: 5 },
+                        Instr { dest: None, op: Op::Drop(1), span_id: 6 },
+                    ],
+                    term: Term::Return(None),
+                },
+                Block {
+                    instrs: vec![Instr { dest: None, op: Op::Print(2), span_id: 7 }],
+                    term: Term::Return(None),
+                },
+            ],
+        }],
+    };
+    let before = run(&prog);
+    let _ = run_all(&mut prog);
+    let after = run(&prog);
+    assert_eq!(before.stdout, vec!["1"]);
+    assert_eq!(before.stdout, after.stdout);
+    assert_eq!(before.drops, vec![2, 1]);
+    assert_eq!(before.drops, after.drops);
+}

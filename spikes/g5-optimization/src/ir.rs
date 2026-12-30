@@ -25,6 +25,7 @@ pub enum Op {
     CheckedAdd(usize, usize),
     CheckedSub(usize, usize),
     CheckedMul(usize, usize),
+    CheckedDiv(usize, usize),
     /// Heap or stack-promoted allocation of a 2-field struct `(f0, f1)`.
     AllocPair { kind: AllocKind, f0: usize, f1: usize },
     /// Load field `field` (0 or 1) from pair local `base`.

@@ -1,9 +1,13 @@
 //! Lexical Region (Arena) Allocator Prototype.
 //!
-//! Distinguishes:
-//! - Plain-data bump allocations (zero drop-log overhead, O(1) bulk free)
-//! - Resource-bearing allocations with LIFO destructor registration executed
-//!   deterministically before slab chunks are released.
+//! Complexity & Lifetime Guarantees (corrected):
+//! - Plain-data bump allocation: O(1) amortized (chunk growth allocates a new slab).
+//! - Plain-data bulk `reset()` (`drops.is_empty()`): O(chunks), i.e., O(1) for a single chunk.
+//! - Destructor-aware `reset()` / `Drop`: **O(chunks + k)** where `k = drops.len()`;
+//!   each initialized resource-owning object executes its destructor individually in LIFO order.
+//! - Chunk deallocation (`Drop`): O(chunks).
+//! - Reference safety: `reset(&mut self)` requires exclusive access, so Rust's borrow checker
+//!   prevents resetting a region while any `&mut T` / `&mut [T]` returned by it remains live.
 
 use crate::{align_up, checked_array_bytes, RuntimeError};
 use std::alloc::{alloc, dealloc, Layout};
@@ -156,14 +160,22 @@ impl Region {
     }
 
     /// Resource-bearing allocation with LIFO destructor registration.
+    ///
+    /// Reserves drop-log capacity BEFORE moving `value` into the slab so an
+    /// OOM in `self.drops` cannot leak `value`'s destructor.
     pub fn alloc_with_drop<T>(&mut self, value: T) -> Result<&mut T, RuntimeError> {
         unsafe fn drop_thunk<T>(p: *mut u8) {
             ptr::drop_in_place(p as *mut T);
         }
+        let needs_drop = std::mem::needs_drop::<T>();
+        if needs_drop {
+            // Reserve before allocating/writing so failure cannot lose `value`.
+            self.drops.reserve(1);
+        }
         let p = self.alloc_bytes(std::mem::size_of::<T>(), std::mem::align_of::<T>())?;
         let tp = p.as_ptr() as *mut T;
         unsafe { ptr::write(tp, value) };
-        if std::mem::needs_drop::<T>() {
+        if needs_drop {
             self.drops.push(DropEntry {
                 ptr: p.as_ptr(),
                 drop_fn: drop_thunk::<T>,
@@ -172,8 +184,8 @@ impl Region {
         Ok(unsafe { &mut *tp })
     }
 
-    /// Runs registered destructors in LIFO order and resets chunk offsets
-    /// for O(1) reuse across request/parse iterations.
+    /// Runs registered destructors in LIFO order (O(k) for k resource objects)
+    /// and resets chunk offsets (O(chunks)) for reuse across request/parse iterations.
     pub fn reset(&mut self) {
         while let Some(entry) = self.drops.pop() {
             unsafe { (entry.drop_fn)(entry.ptr) };

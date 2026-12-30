@@ -14,6 +14,7 @@ pub enum Val {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Trap {
     Overflow,
+    DivZero,
     Bounds,
     MissingFn,
     TypeError,
@@ -104,6 +105,27 @@ fn exec_fn(prog: &OptProgram, name: &str, trace: &mut ExecTrace) -> Option<Val> 
                 },
                 Op::CheckedMul(a, c) => match (env.get(a), env.get(c)) {
                     (Some(Val::Int(x)), Some(Val::Int(y))) => match x.checked_mul(*y) {
+                        Some(r) => {
+                            if let Some(d) = ins.dest {
+                                env.insert(d, Val::Int(r));
+                            }
+                        }
+                        None => {
+                            trace.trap = Some(Trap::Overflow);
+                            return None;
+                        }
+                    },
+                    _ => {
+                        trace.trap = Some(Trap::TypeError);
+                        return None;
+                    }
+                },
+                Op::CheckedDiv(a, c) => match (env.get(a), env.get(c)) {
+                    (Some(Val::Int(_)), Some(Val::Int(0))) => {
+                        trace.trap = Some(Trap::DivZero);
+                        return None;
+                    }
+                    (Some(Val::Int(x)), Some(Val::Int(y))) => match x.checked_div(*y) {
                         Some(r) => {
                             if let Some(d) = ins.dest {
                                 env.insert(d, Val::Int(r));

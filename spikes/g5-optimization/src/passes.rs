@@ -274,7 +274,10 @@ pub fn dce(f: &mut OptFn) -> usize {
                 Op::Copy(a) | Op::Print(a) | Op::Drop(a) => {
                     used.insert(*a);
                 }
-                Op::CheckedAdd(a, c) | Op::CheckedSub(a, c) | Op::CheckedMul(a, c) => {
+                Op::CheckedAdd(a, c)
+                | Op::CheckedSub(a, c)
+                | Op::CheckedMul(a, c)
+                | Op::CheckedDiv(a, c) => {
                     used.insert(*a);
                     used.insert(*c);
                 }
