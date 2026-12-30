@@ -1,0 +1,39 @@
+# Inactive proposal. Activation requires Muse coordination and founder authorization.
+name: G5 standalone verification
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'spikes/g5-verifier/**'
+      - 'crates/omnix-compiler/**'
+      - '.github/workflows/g5-verification.yml'
+permissions:
+  contents: read
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build and run both verifiers, models, adapter, destructors and replay
+        run: python spikes/g5-verifier/ci.py
+      - name: Retain replay evidence and failing seeds
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: g5-${{ matrix.os }}-${{ github.event.pull_request.head.sha || github.sha }}
+          path: |
+            spikes/g5-verifier/phase2-report.json
+            spikes/g5-verifier/*failure*.json
+            spikes/g5-verifier/mismatch.json

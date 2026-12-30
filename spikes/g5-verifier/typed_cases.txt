@@ -1,0 +1,56 @@
+# expected|invariant|program
+OK|nested siblings independent|v2 type Pair a:Resource b:Resource;type Box pair:Pair;let obj Box|init obj;mut first@1 obj.pair.a;mut second@1 obj.pair.b;edit first@1;end second@1;end first@1;drop obj;ok
+ALIAS|outer move conflicts with descendant|v2 type P x:Resource;type Q p:P;let a Q;let b Q|init a;share ref@1 a.p.x;move a b;ok
+ALIAS|ancestor loan blocks descendant|v2 type P x:Resource;let a P|init a;mut ref@1 a;read a.x;ok
+UNINIT|partial move invalidates ancestor|v2 type P x:Resource y:Int;let a P;let dst Resource|init a;move a.x dst;read a;ok
+OK|partial reinitialization|v2 type P x:Resource y:Int;let a P;let dst Resource|init a;move a.x dst;init a.x;drop a;drop dst;ok
+TYPE|nominal layout identity|v2 type A x:Int;type B x:Int;let a A;let b B|init a;copy a b;ok
+TYPE|collection incompatible with scalar resource|v2 let values ListInt;let field Resource|init values;move values field;ok
+TYPE|distinct list element types|v2 let a ListInt;let b ListBool|init a;move a b;ok
+TYPE|numeric signedness|v2 let a Int;let b UInt|init a;copy a b;ok
+NONCOPY|nested resource blocks aggregate copy|v2 type A x:Resource;let a A;let b A|init a;copy a b;ok
+OK|copy trivial aggregate|v2 type A x:Int y:Bool;let a A;let b A|init a;copy a b;read b;ok
+THREAD|local transfer through aggregate|v2 type A x:Local;let a A|init a;send a;ok
+PUBLIC|public owner cannot be consumed|v2 arg p Resource;let out Resource|move p out;ok
+PUBLIC|no write through public child|v2 type A x:Int;arg p A|write p.x;ok
+PUBLIC|public exclusively borrowed|v2 arg p Resource|mut r@1 p;ok
+PUBLIC|public cannot become result slot|v2 arg p Int;let source Int|init source;copy source p;ok
+PUBLIC|public cannot become owned parameter|v2 arg p Resource;fn f own Resource Unit|invoke f p _ 1 2;ok;err
+OK|public borrow and provenance|v2 arg p Resource|share q@1 p;origin q@1 p;end q@1;ok
+ORIGIN|different public input|v2 arg p Resource;arg q Resource|share r@1 p;origin r@1 q;ok
+ORIGIN|element origin cannot claim entire collection|v2 arg p ListInt;arg i Int|share r@1 p[i];origin r@1 p;ok
+OK|multiple nested regions preserve ancestor|v2 let old Resource;let new Resource|open o;alloc old;open n;alloc new;close n;read old;close o;ok
+REGION|strict region nesting|v2 let x Resource|open a;open b;close a;ok
+UNINIT|moved regional value expires|v2 let x Resource;let y Resource|open a;alloc x;move x y;close a;read y;ok
+ESCAPE|nested region via owned call|v2 let x Resource;fn f own Resource Unit|open a;alloc x;invoke f x _ 3 4;ok;err
+ESCAPE|regional field in return|v2 type P x:Resource y:Int;let a P|open a;init a.y;alloc a.x;return a;ok
+ALIAS|closure of inner region with active loan|v2 let x Resource|open a;open b;alloc x;share q@1 x;close b;ok
+OK|ancestor loan survives inner close|v2 let a Resource|open a;alloc a;share r@1 a;open b;close b;use r@1;end r@1;close a;ok
+OK|versioned loan name reused|v2 let x Resource|init x;share r@1 x;end r@1;drop x;init x;mut r@2 x;edit r@2;end r@2;drop x;ok
+EXPIRED|stale loan after same name rebound|v2 let x Resource|init x;share r@1 x;end r@1;drop x;init x;share r@2 x;use r@1;ok
+GENERATION|replaying old generation rejected|v2 arg data Resource|share a@1 data;end a@1;share a@1 data;ok
+BUSY|active register cannot be rebound|v2 arg data Resource|share a@1 data;share a@2 data;ok
+ALIAS|retained second alias|v2 let x Resource|init x;share a@1 x;share b@1 x;end a@1;drop x;ok
+ALIAS|growth invalidates element|v2 let xs ListInt;arg i Int|init xs;share view@1 xs[i];push xs;ok
+ALIAS|unknown indices may overlap|v2 let xs ListInt;arg i Int;arg j Int|init xs;mut a@1 xs[i];write xs[j];ok
+OK|growth after loan release|v2 let xs ListInt;arg i Int|init xs;share a@1 xs[i];end a@1;push xs;drop xs;ok
+INDEX|noninteger index|v2 let xs ListInt;arg i Bool|init xs;read xs[i];ok
+UNINIT|index itself must be live|v2 let xs ListInt;let i Int|init xs;read xs[i];ok
+PUBLIC|public collection mutation|v2 arg xs ListBool;arg i Int|write xs[i];ok
+ALIAS|loan on one path blocks write at join|v2 let x Resource|init x;if 3;share loan@1 x;write x;drop x;ok
+UNINIT|conditional ownership transfer|v2 let x Resource|init x;if 3;return x;drop x;ok
+EXPIRED|one path ends loan before join|v2 arg x Int|share loan@1 x;if 3;end loan@1;use loan@1;end loan@1;ok
+OK|loan spans a genuine CFG back edge|v2 arg item Int|share r@1 item;use r@1;if 1;end r@1;ok
+UNINIT|loop consumes owner twice|v2 let item Resource|init item;drop item;repeat 1 1;ok
+LIMIT|unbounded fresh allocation loop|v2 let x Resource|init x;drop x;if 0;ok
+OK|owned pass success error cleanup|v2 let a Resource;let b Resource;fn f own Resource Resource|init a;invoke f a b 2 4;drop b;ok;err
+UNINIT|no result on error|v2 let a Resource;let b Resource;fn f own Resource Resource|init a;invoke f a b 2 4;drop b;ok;read b;err
+UNINIT|callee consumes even on error|v2 let a Resource;fn f own Resource Unit|init a;invoke f a _ 2 3;ok;drop a;err
+LEAK|borrowed call preserves obligation on error|v2 let a Resource;fn f borrow Resource Unit|init a;invoke f a _ 2 4;drop a;ok;err
+SIGNATURE|borrow cannot synthesize owned result|v2 fn f borrow Resource Resource|ok
+TYPE|call argument incompatible|v2 let a ListInt;fn f own Resource Unit|init a;invoke f a _ 2 3;ok;err
+LEAK|explicit exceptional cleanup missing|v2 let a Resource|init a;raise 4;drop a;ok;err
+DUPLICATE|duplicate fields|v2 type Pair a:Int a:Bool|ok
+TYPE|recursive by-value layout refused|v2 type A next:A|ok
+UNSUPPORTED|unknown opcode refused|v2 let x Int|magic x;ok
+OK|legacy collection can grow after move to leaf|init z;move z x.a;push x.a;drop x.a;ok

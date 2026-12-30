@@ -1,3 +1,4 @@
+mod typed;
 use std::{
     collections::{HashSet, VecDeque},
     io::{self, BufRead, Read},
@@ -95,7 +96,7 @@ fn step(s: &mut State, i: &[&str]) -> Result<()> {
             if m == PARAM && i[0] != "read" {
                 return Err("PUBLIC");
             }
-            if i[0] == "push" && m != 16 {
+            if i[0] == "push" && kind(m) != 0 {
                 return Err("TYPE");
             }
             if matches!(i[0], "send" | "return" | "capture") {
@@ -140,7 +141,7 @@ fn step(s: &mut State, i: &[&str]) -> Result<()> {
             if exclusive && m == PARAM {
                 return Err("PUBLIC");
             }
-            if i[0] == "view" && m != 16 {
+            if i[0] == "view" && kind(m) != 0 {
                 return Err("TYPE");
             }
             if s.loans[l].0 != 0 {
@@ -192,9 +193,12 @@ fn step(s: &mut State, i: &[&str]) -> Result<()> {
     };
     Ok(())
 }
-fn verify(line: &str) -> std::result::Result<(), (usize, Error)> {
+pub fn verify(line: &str) -> std::result::Result<(), (usize, Error)> {
     if line.len() > 8192 {
         return Err((0, "LIMIT"));
+    }
+    if let Some(body) = line.strip_prefix("v2 ") {
+        return typed::verify(body);
     }
     let ops: Vec<Vec<_>> = line
         .split(';')

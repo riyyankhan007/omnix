@@ -34,14 +34,20 @@ def report(ir):
     check(b'\n' not in ir and b'\r' not in ir, 'one record only')
     code, pc = run([ir])[0]
     passed = code == 'OK'
-    return dict(ir_sha256=digest(ir), version='astra-0.1',
+    typed = ir.startswith(b'v2 ')
+    assumptions = ['trusted translator', 'explicit loan ends', 'atomic infallible drops']
+    if typed:
+        assumptions.extend(['trusted invoke contracts', 'checked indices', 'fixed lexical cleanup'])
+    else:
+        assumptions.append('loan names refer to latest binding')
+    return dict(ir_sha256=digest(ir), version='astra-0.2', dialect='typed' if typed else 'legacy',
                 verifier_sha256=digest(EXE.read_bytes()),
                 status='accepted' if passed else 'rejected',
                 verified_invariants=['initialized reads', 'exclusive loan exclusion',
                                      'explicit exit cleanup', 'region confinement'] if passed else [],
                 failed_obligations=[] if passed else [dict(code=code, instruction=int(pc))],
                 unsupported_constructs=[int(pc)] if code == 'UNSUPPORTED' else [],
-                assumptions=['trusted translator', 'explicit loan ends', 'atomic infallible drops'],
+                assumptions=assumptions,
                 evidence=dict(static='bounded IR analysis', proven=[], runtime_monitored=[],
                               test_observations=['verifier executed'],
                               unknown=['lowering correctness', 'termination', 'FFI']))

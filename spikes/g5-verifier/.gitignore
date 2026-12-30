@@ -3,3 +3,7 @@
 /*.exe
 /*.pdb
 /report.json
+/adapter
+/lifecycle
+/*.rlib
+/phase2-report.json

@@ -1,3 +1,5 @@
+rustc 1.101.0 (4fe83d837 2026-12-22)
+3.11.4 (tags/v3.11.4:d2340ef, Jun  7 2023, 05:45:37) [MSC v.1934 64 bit (AMD64)]
 regressions 161 positive 49
 artifact replay, tampering, freshness and diagnostic checks passed
 malformed and budget checks 2206
@@ -6,3 +8,21 @@ regressions 161 positive 49
 artifact replay, tampering, freshness and diagnostic checks passed
 malformed and budget checks 2206
 model 89012 3000 accepted 1447 rejected 1553 mismatches 0
+archived semantic witnesses 6
+Phase 2 cases 55 positive 11
+boundary checks 9
+typed artifact replay and tamper checks passed
+MIR comparisons 4 matched, 5 unsupported or invalid rejected
+CFG seed 51731 graphs 1200 accepted 587 rejected 613 mismatches 0
+CFG seed 89512 graphs 1200 accepted 606 rejected 594 mismatches 0
+distinct CFG inputs across both seeds 2387
+explicit ["one"]
+declaration_order ["first", "second"]
+partial_error ["first", "outer"]
+partial_move ["second", "first"]
+reinit ["first", "new", "second"]
+early ["inner", "outer"]
+normal ["inner", "after", "outer"]
+regions ["inner2", "inner1", "outer2", "outer1"]
+cleanup_failure ["first", "second", "outer"]
+9 lifecycle traces matched including expected caught cleanup panic

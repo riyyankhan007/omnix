@@ -1,66 +1,77 @@
-# Astra G5 experimental ownership checker
+# Astra G5 experimental ownership checker, Phase 2
 
-Research only. Base [Muse G4 20a5ba597683b8288f6f4e484a2bb7a2c6f0979b](https://github.com/riyyankhan007/omnix/commit/20a5ba597683b8288f6f4e484a2bb7a2c6f0979b). Independent review requested. No production entry point, ABI decision, GC replacement or acceptance authority.
+[Draft PR 5](https://github.com/riyyankhan007/omnix/pull/5) builds on research commit ee98b1c and G4 base 20a5ba597683b8288f6f4e484a2bb7a2c6f0979b. No production entry point or workflow is changed. The semantics below are working hypotheses for independent review.
 
-## Run from spikes/g5-verifier
+## Reproduce
 
-Rust stable, Python 3.11+, standard libraries only. Tested on Windows x64 with Rust 1.101.0 GNU and Python 3.11.4. For that target without GCC, add `-C linker=rust-lld -C link-self-contained=yes` to each rustc invocation. On Unix use ./verify and ./bench. Use a dedicated local build directory or this directory with trusted executables.
+Use a trusted checkout, Python 3.11 and stable Rust with a working linker. No package installation is required. Run from spikes/g5-verifier.
 
 ~~~sh
-rustc --edition 2021 verify.rs
-python check.py
-python check.py 89012 3000
-echo "init x;mut a x.a;read x.b;end a;drop x;ok" | ./verify
-python check.py report "init x;drop x;ok" > report.json
-python check.py replay "init x;drop x;ok" report.json
+python ci.py
+python phase2.py 51731 1200
+python check.py report "v2 let file Resource|init file;drop file;ok" > report.json
+python check.py replay "v2 let file Resource|init file;drop file;ok" report.json
 rustc --edition 2021 -O bench.rs
 python measure.py
 ~~~
 
-On Windows PowerShell use .\verify.exe for the pipe. The report command also works on rejected IR. Replay checks equality with a fresh run including binary and IR digests. A matching rejection is still a rejection. Consumers must require status accepted separately. Rebuilding can change the binary digest. JSON is unsigned, with no trusted clock, identity, or provenance protection against replacement of the checker itself. G6 would need trusted builds, a versioned schema, bound translation inputs and an independent attestation policy.
+On Windows x64 GNU without GCC, set `$env:ASTRA_RUSTFLAGS="-C linker=rust-lld -C link-self-contained=yes"` before ci.py. Add those two -C flags directly to the benchmark build too. The proposed Windows hosted runner uses its default MSVC toolchain. ci.py builds verify.rs, lifecycle.rs, a read-only production compiler rlib and adapter.rs, then executes all checks including command-line replay. Look for the final lifecycle trace summary and exit status zero. To run a single program, pipe one line into ./verify or .\verify.exe. To inspect an advisory projection, pipe Omnix source into ./adapter or .\adapter.exe.
 
-## IR contract
+g5-proposed.yml is an **inactive proposal** for .github/workflows/g5-verification.yml. It checks out the exact PR head on Linux, Windows and macOS, disables persisted credentials and runs ci.py independently of G4. A separate approval and Muse coordination are pending before activation. The inherited workflow provides no G5 result. Windows x64 GNU is the only locally observed host. Linux, macOS and hosted Windows execution are unverified.
 
-Each UTF-8 line is one program. Semicolons separate instructions, whitespace separates tokens. One output record per input, stable diagnostic code then zero-based instruction number. OK 0 denotes acceptance. Exit status alone is insufficient. A framing overflow returns LIMIT and stops the stream. Reject missing records. Maximum 8192 bytes, 256 instructions, 8192 reachable instruction/state pairs and array length 4096. A bounded breadth-first worklist explores both successors of if. Joins retain a set of distinct incoming states. Identical states converge on loop back edges. Dead instructions, out-of-range successors, no reachable exit and unknown instructions fail closed. A reachable exit does not imply termination on every path.
+## Typed input
 
-* x and y each own two disjoint resource leaves .a and .b. z is a single resource leaf with collection operations. v and w are trivial copyable values. t is local-only. p is the sole immutable public input. No user-defined layouts.
-* init P creates a fresh owner in vacant storage. alloc P does so inside a single open region. open and close delimit that region. close performs abstract cleanup of all its remaining leaves and fails on outstanding borrows. No nested regions. read P, write P and push z require initialization. Writes modify contents without replacing ownership.
-* move P Q transfers leaf duties into empty compatible storage, including region provenance. copy P Q duplicates only trivial data. drop P consumes a duty. return P, send P and capture P transfer ownership to a trusted external sink. These are transfer instructions, not terminators. Local-only t cannot be sent. Scope cleanup must be explicit before ok or err. No transfer of arena owners.
-* share R P, mut R P, closure R P and view R z create loans in registers a through d. Only mut grants exclusive edit. use R, edit R and end R act on current bindings. escape R rejects a borrowed escape. origin R p checks exported reference provenance against p. It is a declaration check, without a caller model. Rebinding discards a register name's old identity, so translators must preserve reference identity.
-* goto N and if N use absolute instruction indices. if also falls through. array N K checks positive declared length against initialization count only. It does not prove G4 array construction or alias safety.
+One bounded UTF-8 record per line. Start with `v2 `, separate declarations with semicolons, add a vertical bar, then separate instructions with semicolons. Success is exactly `OK 0`. Failures have a stable code and zero-based instruction index. Header errors use index zero. Reject missing output, malformed records and any non-OK status. Framing overflow terminates the stream.
 
-## Evidence and reproducibility
+~~~text
+v2 type Pair left:Resource right:Resource;let p Pair|init p;share view@1 p.left;write p.right;end view@1;drop p;ok
+v2 let f Resource;let out Resource;fn transfer own Resource Resource|init f;invoke transfer f out 2 4;drop out;ok;err
+v2 let entries ListInt;arg index Int|init entries;share item@1 entries[index];push entries;end item@1;drop entries;ok
+~~~
 
-cases.txt contains expected code, invariant and executable input per row. 161 distinct programs, 49 accepted and 112 rejected. check.py enforces distinct inputs and expected codes. observations.txt records both seeds. The 2,206 rejection checks per seed include malformed bytes, CFGs, type and ownership transitions, lengths, registers, frame and state exhaustion. The repeated suite is not additional unique regression coverage.
+The last example fails ALIAS at instruction 2. See typed_cases.txt for all named positive and negative examples.
 
-model.py executes concrete allocation identities with an object table, region identities, references and a reclamation ledger. It never joins states. Differential coverage is limited to straight-line programs over scalar resource slots, explicit loans, regions and transfers. Seeds 50731 and 89012 produced 5,000 comparisons, 2,448 accepted and 2,552 rejected with zero observed acceptance mismatches. Diagnostic equivalence is not tested by the model. The generator favors legal prefixes, then perturbs them. This distribution is biased. Repeat with python check.py SEED COUNT. On disagreement inspect mismatch.json with original, reduced sequence and replay command. Malformed campaigns retain isolated failures in fuzz-failure.json and reduce crashes by deletion. Preserve minimized cases in cases.txt after reviewing the expected result. No panic or differential failure artifact was observed. This harness exercises the experimental checker only.
+* Identifiers begin with an ASCII letter or underscore, followed by ASCII alphanumeric characters or underscores, at most 32 bytes. Declare nominal aggregates before use with type Name field:Type ... . Recursive by-value definitions fail. let introduces empty storage. arg introduces an immutable caller-owned public input. Int, UInt, Float, Unit and Bool are trivial. Resource, Local, ListInt and ListBool carry cleanup duties. Local cannot cross send. Nested aggregates are copyable only when all leaves are trivial. Transfers require exact nominal type identity.
+* init constructs a fresh value. alloc constructs in the innermost open region. open NAME and close NAME nest strictly. Each live leaf has its own allocation generation and region token. move A B transfers those identities to vacant storage. copy A B creates fresh independent trivial leaves. drop consumes, read observes, write changes contents, push grows a list. send and return transfer to trusted sinks and are instructions, not terminators. A regional owner cannot escape. close checks outstanding loans and discharges all remaining regional leaves, including moved ones.
+* Dot paths select fields. An initialized Int place supplies a dynamic index in xs[i]. Reads, writes and loans on elements conservatively alias the entire list. Index evaluation happens at loan creation. The verifier assumes runtime bounds checks. It cannot prove index range or element disjointness. Element moves are unsupported.
+* share name@1 P and mut name@1 P bind shared and exclusive loans. use, edit and end take a versioned handle. Rebinding requires the previous loan to end and the generation to advance by one. Loan targets include allocation generations. origin HANDLE PUBLIC_PLACE requires the exact public leaf set and excludes indexed views. No inferred lifetime, reborrow or caller analysis.
+* goto N jumps. if N and raise N explore fallthrough and an alternate or exceptional edge respectively. repeat K N takes K additional back edges to N. ok and err both require closed regions, ended loans and no outstanding nontrivial local owner. Branch and exception conditions are nondeterministic. A reachable exit does not prove termination.
+* fn NAME own T T describes a consuming transfer that returns the same owner on success and cleans up on failure. fn NAME own T Unit consumes on either outcome. fn NAME borrow T Unit observes without retention. invoke NAME SOURCE DEST SUCCESS ERROR uses absolute successor indices and _ for a Unit result. These are trusted one-parameter effect summaries. They do not check arbitrary callee bodies. const and output preserve supported MIR scalar literals and output effects.
+* The worklist retains the union of distinct incoming states including loan and region identities. Limits are 8,192 bytes, 256 operations, 64 leaves, 128 expanded places, eight nested field levels, 64 loan names, 12 active regions, 256 allocation/region identities, 16 extra repeat iterations and 2,048 reachable states. Unknown operations, dead code, malformed edges and budget exhaustion reject. Unbounded loops with fresh identities may conservatively hit LIMIT.
 
-## Architecture questions for Gemini and independent reviewers
+## Compatibility and counterexamples
 
-ADR 0004 and ../g5-memory/COMPATIBILITY.md are research inputs. Gemini's revised specification was unavailable. The following are executable witnesses for decisions, not founder-approved semantics.
+Unprefixed Phase 1 programs still use verify.rs and cases.txt. The fixed x/y pair leaves and z are now one legacy collection-capable resource type. Original ee98b1c accepted a move from z into x.a but rejected push on x.a. Legacy loan registers a–d can be rebound **after end**. A later use names the latest binding. That grammar cannot identify a stale handle. Typed handles solve the distinction explicitly. counterexamples.json records original replay results and minimized semantic witnesses. These are separate from generated model disagreements. No generated disagreement was observed.
 
-|Question|Program|Current response|
+check.py executes the original concrete allocation model, malformed IR campaign and report replay. cfg_model.py independently enumerates bounded paths by cloning concrete heaps and call frames. It models actual object identities, scope membership, partial field construction, borrows, transfers and cleanup. It does not use the verifier's fixed point. Generated CFGs combine joins, optional unwind edges, loop-carried loans and owner restoration, nested regions, and three concrete callee behaviors. This is a structured subset of the typed IR. It excludes arbitrary layouts, unrestricted cycles, index projections and concurrent execution. phase2.py archives the first mismatch with seed, original, reduced IR and replay command. Reduction removes data operations and repairs branch offsets. It is not a globally minimal graph search.
+
+### Observations
+
+See observations.txt for Windows results. Phase 1 ran 161 cases, two seeds of 2,206 malformed and budget checks each, and 5,000 straight-line comparisons. Phase 2 added 55 named cases including one compatibility case, nine boundary checks and six archived witnesses. Do not sum overlapping examples as independent coverage. Seeds 51731 and 89512 each ran 1,200 CFG comparisons, with 2,387 distinct serialized programs across seeds. Zero observed acceptance mismatches. Diagnostic equivalence and formal soundness remain unverified.
+
+Reports bind IR bytes, dialect, checker binary digest and version. Replay recomputes the full report. A matching rejection is still a rejection. Reports are unsigned. A compromised checker, translator or build environment is outside the assurance boundary. No theorem, external timestamp or runtime attestation is supplied.
+
+## Actual cleanup and MIR advisory boundary
+
+lifecycle.rs owns heap buffers and records real Rust Drop calls. Nine traces cover declaration order, single destruction, partial construction, partial move, replacement, early and normal return, propagation, nested LIFO regions and a caught panic with remaining field cleanup. The runner expects the panic hook on stderr and verifies the exact trace. Panic during another unwind, cancellation, abort mode, OS resource failure and actual Omnix destructor lowering are unverified. The abstract checker assumes infallible cleanup, so the panic trace exposes a specification decision.
+
+adapter.rs invokes the unmodified Omnix compiler, then examines its typed MIR by shared reference. The supported subset is a single main block with immutable Int, Bool and Unit locals, constants, copies, print and a void return. Each operation keeps its original line, column and byte offset in a parallel source map. The block span supplies the terminator location. Effects beyond output, mutable or unsupported locals, arithmetic, calls, extra CFG blocks and nontrivial contracts are rejected. No production ownership decision depends on this tool. phase2.py interprets the projected operations separately and compares output with G4 for four programs, checks span offsets, and expects rejection on five other inputs. Advisory success for this subset says nothing about G4 aliasing containers. Use only trusted bounded source fixtures.
+
+## Allocation measurements
+
+measure.py replaces samples.csv and prints the summary in summary.txt. Windows x64 Rust 1.101.0 GNU, same host and optimized toolchain for each pair. One fresh process per variant, 100 batches of 1,000 items including the first batch, checksum on every batch. p99 is nearest rank by batch. Peak working set includes the process. Non-Windows peak uses Linux VmHWM if available, otherwise zero indicates unavailable. Clear time excludes early temporaries. Allocations include realloc calls, excluding the preallocated result buffer. Explicit bytes count source-level payload movements, excluding hidden compiler moves, scalar stores and allocator relocation. Stored size is the buffer element size excluding indirect storage.
+
+|Pair|Median µs per batch|Observation|
 |---|---|---|
-|Can a body silently consume a public borrow?|return p;ok|PUBLIC|
-|Can an exported reference claim unrelated input origin?|init x;share a x;origin a p;ok|ORIGIN|
-|Can a region be bulk-freed while its captured view lives?|open;alloc z;closure a z;close;ok|ALIAS|
-|Can mutation preserve an active collection view without a stability guarantee?|init z;view a z;push z;ok|ALIAS|
-|Can migration implicitly copy owned aggregates?|init x;copy x y;ok|NONCOPY|
-|Can cleanup ignore one error edge?|init z;if 4;drop z;ok;err|LEAK|
+|Inline fallback / owned, 64 bytes|118.05 / 109.10|Both made 1,000 allocation calls|
+|Mixed inline / owned, alternating 9 and 64 bytes|45.80 / 95.15|500 / 1,000 calls|
+|Direct field writes / temporary record|115.55 / 114.90|18,000 / 62,000 explicit bytes. No median win|
+|Rc / Arc|6.10 / 14.35|Single-thread clone and release of an existing owner, no contention|
+|Growing / reserved with view epoch checks|286.85 / 128.80|Capacity change invalidated the captured epoch, reserved case kept it|
+|Resource group / separate array|1,108.35 / 675.30|Group includes an extra Vec, LIFO cleanup and optimization barriers|
 
-No inference of lifetimes, reborrowing, nested projections, aliasing pointers, destructor bodies, panic during cleanup, cancellation, pinning, weak references, shared graphs, selective GC, FFI, interprocedural checking or actual thread interleavings. Drops are atomic and infallible. A live bit tracks a local cleanup obligation, not physical destructor execution. An external sink assumes responsibility. Region cleanup assumes the runtime performs required drops, unlike a raw bump reset. Unsupported syntax is rejected. A translator that erases effects could invalidate every conclusion.
+Field construction writes directly into two fields of an initialized boxed record. It does not demonstrate compiler placement or eliminate zero initialization. Capacity epochs are experimental observations. The verifier forbids all growth while borrowed, even if storage was reserved. churn uses five fresh processes and matches the historical G4 checksum 4000028000000. No production performance ratio is inferred from standalone Rust.
 
-## Standalone allocation experiments
+## Decisions for independent review
 
-measure.py overwrites samples.csv and prints the summary captured in summary.txt. Each non-churn variant runs in a fresh process for 100 batches of 1,000 items, including the first batch. p99 is nearest rank over batch durations. Every batch checks a checksum. Times include observation, allocation counters and buffer clear. Clear time excludes earlier temporary cleanup. Allocations include realloc calls, excluding the preallocated result buffer. Explicit copy volume is source-level payload bytes, excluding allocator relocation, scalar stores, implicit moves and optimizer effects. Stored size is the Rust buffer element size, excluding indirect allocations. The stack variant stores only its score, using a 22-byte temporary. RSS is cumulative process peak working set on Win64 or VmHWM on Linux, zero when unavailable. Small process differences are noisy.
-
-* Short nine-byte inputs took 79.45 µs per owned batch versus 20.4 µs inline and 4.2 µs borrowed. Inline storage used 32 bytes versus 24 for String. Long fallback has a smoke assertion only.
-* One buffer per eight strings used 1,000 allocation calls versus 8,000 separate. This is a grouped byte arena without general destructor support. Destination construction avoids an explicit 22-byte temporary copy. The clone/elide pair halves allocation calls. Reserving vector capacity reduced calls from 2,000 to 1,000 while p99 rose from 279.3 to 316 µs. Do not infer a tail guarantee.
-* churn repeats ../g5-memory/omnix/churn_list.omx arithmetic on two million vectors in five fresh processes. Checksum 4000028000000 matches ../g5-memory/omnix_results.json. Rust median 125.27 ms, 2,000,000 allocation calls. Archived compiler-generated G4 Linux median 399.51 ms and 65.8 MiB, compiler digest prefix 9dd1f7d4cceb3e5e. Different hosts, allocator, safety checks and timing boundaries preclude a speedup claim. Current Windows G4 native comparison remains unverified due to the link failure in job 163135053075. No current G4 allocation count inferred.
-
-## Proposed integration gates
-
-1. Obtain an independently reviewed normative ownership contract, especially public modes, origins, region cleanup and thread transfer. Require founder approval for semantic changes.
-2. Implement a separate diagnostic-only adapter with typed place IDs, explicit exceptional edges and source maps. Reject missing effects. Run paired compatibility fixtures and validate translation against the interpreter.
-3. Expand the concrete model to CFG exploration and generation-aware handles. Require independent negative tests, platform CI, resource bounds and native drop traces before relying on reports.
-4. Compare matched release binaries on one host, including long strings, actual resource drops and allocator pressure. Any production enforcement or representation change needs its own decision. No self-approval.
+ADR 0004 and ../g5-memory/COMPATIBILITY.md remain research inputs. No separately identifiable revised Gemini specification was available. Resolve public ownership inference versus explicit borrow declarations, origin subtyping, write and growth stability, whether error edges consume arguments, and whether region reset runs resource drops. Review counterexamples.json and typed_cases.txt before approving any semantics. Production integration would need a versioned effects contract, broader translator with exceptional CFG coverage, independent check of lowering and runtime traces, adversarial model coverage, and founder authorization. Neither this PR nor a green matrix grants those approvals.

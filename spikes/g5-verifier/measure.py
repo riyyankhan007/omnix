@@ -7,7 +7,8 @@ import platform
 import statistics
 import subprocess
 
-variants = 'owned borrow small stack clone elide destination temporary region separate grow reserve churn'
+variants = ('owned borrow small stack clone elide destination temporary region separate grow reserve churn '
+            'long long_owned mixed mixed_owned field record_copy rc arc resource_region growth_epoch reserved_epoch')
 exe = Path('bench.exe' if os.name == 'nt' else 'bench').resolve()
 print(platform.platform(), platform.machine(), os.getenv('PROCESSOR_IDENTIFIER',''))
 print(subprocess.check_output(['rustc','-V'], text=True).strip())
@@ -18,9 +19,14 @@ with open('samples.csv', 'w', newline='') as raw:
     for name in variants.split():
         rows = []
         expected = 1000*sum(b'ownership')
-        if name in ('region','separate'):
+        if name in ('region','separate','resource_region'):
             expected *= 8
-        if name in ('grow','reserve'):
+        if name in ('field','record_copy'):
+            expected *= 2
+        if name.startswith(('long', 'mixed')):
+            long_score = 1000*sum((b'0123456789'*7)[:64])
+            expected = long_score if name.startswith('long') else (expected+long_score)//2
+        if name in ('grow','reserve','growth_epoch','reserved_epoch'):
             expected = sum(2*i+15 for i in range(1000))
         if name == 'churn':
             expected = 4000028000000
