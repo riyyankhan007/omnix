@@ -34,10 +34,6 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Format check (g5-runtime & g5-optimization)
-        run: |
-          cargo fmt --manifest-path spikes/g5-runtime/Cargo.toml -- --check
-          cargo fmt --manifest-path spikes/g5-optimization/Cargo.toml -- --check
       - name: Check & clippy -D warnings (g5-runtime)
         run: |
           cargo check --manifest-path spikes/g5-runtime/Cargo.toml --all-targets
@@ -54,6 +50,10 @@ jobs:
         run: |
           cargo test --release --manifest-path spikes/g5-runtime/Cargo.toml -- --nocapture
           cargo test --release --manifest-path spikes/g5-optimization/Cargo.toml -- --nocapture
+      - name: Format check (g5-runtime & g5-optimization)
+        run: |
+          cargo fmt --manifest-path spikes/g5-runtime/Cargo.toml -- --check
+          cargo fmt --manifest-path spikes/g5-optimization/Cargo.toml -- --check
       - name: Python structural harness check
         run: |
           python spikes/g5-runtime-benchmarks/bench_harness.py

@@ -270,7 +270,7 @@ impl<K: Eq + Hash, V> FlatMap<K, V> {
         let mut idx = (h as usize) & mask;
         loop {
             match &self.slots[idx] {
-                Some((eh, ek, ev)) if *eh == h && *ek == key => return Some(ev),
+                Some((eh, ek, ev)) if *eh == h && *ek == *key => return Some(ev),
                 Some(_) => idx = (idx + 1) & mask,
                 None => return None,
             }
@@ -284,7 +284,7 @@ impl<K: Eq + Hash, V> FlatMap<K, V> {
         let mut idx = (h as usize) & mask;
         loop {
             match &self.slots[idx] {
-                Some((eh, ek, _)) if *eh == h && *ek == key => break,
+                Some((eh, ek, _)) if *eh == h && *ek == *key => break,
                 Some(_) => idx = (idx + 1) & mask,
                 None => return None,
             }
