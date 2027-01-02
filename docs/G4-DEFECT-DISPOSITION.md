@@ -146,18 +146,29 @@ Fixed in this candidate (regressions: `crates/omnix-compiler/tests/g4_defects.rs
 - **A8 FIXED (seeding)**: CSPRNG seed getrandom/arc4random_buf/
   BCryptGenRandom, ASLR only fallback. Adversarial collision stress
   still not run; no DoS-resistance claim (UNTRUSTED gate).
-- **B2 FIXED**: verifier allows Array-as-List only for read-only
-  index/len/contains; push/index_set on Array rejected; Array dest
-  only via Copy/list-constructor; Array→List alias dest rejected.
+- **B2 FIXED**: List→Array only via `array_from_list_*_<n>` conversion
+  (fresh copy, runtime exact-length trap `OMX-RUNTIME-003`, canonical
+  decimal n>0); verifier dest types match exactly (no Copy retyping
+  either direction) and Array-as-List arguments only for read-only
+  index/len/contains/get/snapshot/str_join via the shared
+  `arg_compatible` predicate (HIR + verifier + interp, interp also
+  checks backing length); push/index_set/index-assign on Array
+  rejected. Record/enum Array fields, for-over-Array and array
+  literal call arguments work in interp and native.
 - **B4 FIXED**: unreachable-block uses must be param or defined
   earlier in same block.
 - **B6 FIXED (silent-no-op)**: interp central builtin arity/type
   validation traps `OMX-RUNTIME-003`; missing terminator/block/local
   guarded, no unwrap/index panics on those paths. Exhaustive
   panic-proofing remains conditional on CI IR fuzz (see row).
-- **B7 FIXED (cache/temp)**: no shared-temp cache fallback (fresh
-  build in exclusive dir without HOME), cache dir created 0700,
-  symlink/group-other-writable cache rejected, native-endian string
+- **B7 FIXED (cache/temp)**: no shared-temp cache fallback; cache
+  requires absolute non-empty `HOME`/`OMNIX_CACHE_DIR`, unix cache dir
+  and files must have mode & 0o077 == 0 and owner uid matching the
+  parent directory, digest sidecar verified before reuse, publish via
+  temp file inside the cache dir + rename (no copy fallback, cache
+  errors fall back to the fresh build-dir object), cache key includes
+  target os/arch and cc version. Windows cache is disabled (fresh
+  build every time) until an ACL check exists. Native-endian string
   length, 64-bit LE host explicitly required, `max_string_bytes`
   i64-range validated. BE/32-bit remain unsupported by design.
 - **QA-D4 FIXED**: oracle argv sanitized, invalid UTF-8 → `None`.

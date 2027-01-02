@@ -442,6 +442,15 @@ impl Checker {
         let (kind, diverges) = {
             let id = self.lookup(name, s.span)?;
             let lty = self.locals[id].ty;
+            // B2-4: fixed arrays are immutable through indexing; the
+            // length contract would otherwise need a mutable alias.
+            if matches!(lty, Ty::ArrayInt(_) | Ty::ArrayString(_)) {
+                return Err(err(
+                    "OMX-COMP-001",
+                    "index assignment on fixed Array is not supported",
+                    s.span,
+                ));
+            }
             let elem = lty
                 .elem()
                 .ok_or_else(|| err("OMX-COMP-001", "index assignment on non-list", s.span))?;
@@ -552,6 +561,10 @@ impl Checker {
                 .ty
                 .elem()
                 .ok_or_else(|| err("OMX-COMP-001", "for requires a list/array", s.span))?;
+            // MIR lowering snapshots the iterable at entry (allocation),
+            // including when it is an Array parameter with no other
+            // allocating expression in the function.
+            self.effects.insert("allocation");
             self.scopes.push(HashMap::new());
             let local = self.add_local(name, elem, false);
             self.loop_depth += 1;
@@ -672,10 +685,38 @@ impl Checker {
         };
         Ok((HirStmt { span: s.span, kind }, diverges))
     }
+    /// Does MIR `default_value(ty)` push elements (Array default, or a
+    /// record/enum default containing one)? Bounded; cyclic decls are
+    /// rejected by the verifier and cannot recurse forever here.
+    fn default_pushes(&self, ty: Ty, depth: usize) -> bool {
+        if depth > 64 {
+            return true;
+        }
+        match ty {
+            Ty::ArrayInt(_) | Ty::ArrayString(_) => true,
+            Ty::Record(id) => self
+                .structs
+                .get(id as usize)
+                .map(|d| d.fields.iter().any(|f| self.default_pushes(f.1, depth + 1)))
+                .unwrap_or(false),
+            Ty::Enum(id) => self
+                .enums
+                .get(id as usize)
+                .and_then(|d| d.variants.first())
+                .and_then(|v| v.1)
+                .map(|t| self.default_pushes(t, depth + 1))
+                .unwrap_or(false),
+            _ => false,
+        }
+    }
     fn builtin(&mut self, name: &str, args: Vec<HirExpr>, span: Span) -> Result<HirExpr> {
         let spec = builtins::lookup(name)
             .ok_or_else(|| err("OMX-COMP-001", format!("unknown builtin {name}"), span))?;
-        if args.len() != spec.params.len() || args.iter().zip(spec.params).any(|(a, t)| a.ty != *t)
+        if args.len() != spec.params.len()
+            || args
+                .iter()
+                .zip(spec.params)
+                .any(|(a, t)| !builtins::arg_compatible(name, a.ty, *t))
         {
             return Err(err(
                 "OMX-COMP-001",
@@ -933,20 +974,9 @@ impl Checker {
                 Ty::Bool => "index_bool",
                 _ => unreachable!(),
             };
-            // Array stored as list internally; index builtin traps on bounds.
-            let b = if matches!(b.ty, Ty::ArrayInt(_)) {
-                HirExpr {
-                    ty: Ty::ListInt,
-                    ..b
-                }
-            } else if matches!(b.ty, Ty::ArrayString(_)) {
-                HirExpr {
-                    ty: Ty::ListString,
-                    ..b
-                }
-            } else {
-                b
-            };
+            // B2-3: no retyping of the index base; arg_compatible
+            // admits Array<T,N> for the read-only index_* builtin,
+            // which traps on bounds.
             return self.builtin(name, vec![b, i], e.span);
         };
         Ok(HirExpr {
@@ -1085,6 +1115,15 @@ impl Checker {
                 });
             }
             let ty = result_ty.ok_or_else(|| err("OMX-COMP-001", "match with no arms", e.span))?;
+            // MIR lowering initializes the match result with a default
+            // value before branching; heap defaults allocate (Array
+            // defaults build + convert), String/Unit/scalar do not.
+            if ty.is_heap() && ty != Ty::String {
+                self.effects.insert("allocation");
+                if self.default_pushes(ty, 0) {
+                    self.effects.insert("mutation"); // default pushes
+                }
+            }
             (
                 ty,
                 HirExprKind::Match {
@@ -1222,6 +1261,60 @@ impl Checker {
             // Constructors with expected-type inference.
             if let Some(r) = self.hir_ctor_call(e, expected, name, args)? {
                 return Ok(r);
+            }
+            // B2-3: propagate parameter types into user-call arguments
+            // so an array literal (or None) can be passed directly:
+            // f([1,2]) for fn f(a: Array<Int,2>). Alias names keep
+            // their existing resolution precedence.
+            const ALIASES: &[&str] = &[
+                "len",
+                "push",
+                "pop",
+                "get",
+                "set",
+                "remove",
+                "sort",
+                "contains",
+                "map_put",
+                "map_get",
+                "map_contains",
+                "map_keys",
+                "map_remove",
+                "map_len",
+                "string_len",
+                "string_bytes",
+                "string_slice",
+                "string_contains",
+                "string_split",
+                "string_join",
+                "string_upper",
+                "string_lower",
+                "string_trim",
+                "string_get",
+                "string_cmp",
+            ];
+            if name != "print"
+                && builtins::lookup(name).is_none()
+                && !ALIASES.contains(&name.as_str())
+            {
+                if let Some((params, result)) = self.sigs.get(name).cloned() {
+                    if params.len() == args.len() {
+                        let mut hargs = Vec::new();
+                        for (a, t) in args.iter().zip(&params) {
+                            let h = self.expr_expected(a, Some(*t))?;
+                            self.expect(h.ty, *t, e.span)?;
+                            hargs.push(h);
+                        }
+                        return Ok(HirExpr {
+                            ty: result,
+                            span: e.span,
+                            kind: HirExprKind::Call {
+                                name: name.clone(),
+                                args: hargs,
+                            },
+                        });
+                    }
+                }
             }
             let mut hargs = Vec::new();
             for a in args {

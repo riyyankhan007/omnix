@@ -38,6 +38,15 @@ pub fn verify(p: &MirProgram) -> Result<()> {
     if p.functions.len() > 10_000 {
         return Err(err("function count exceeds IR limit", Span::default()));
     }
+    // M-1: a type is well-formed in this program iff Record/Enum ids
+    // are in range and fixed arrays have positive length. Applied to
+    // declarations, every local, and every function result.
+    let ty_ok = |t: Ty| match t {
+        Ty::Record(id) => (id as usize) < p.structs.len(),
+        Ty::Enum(id) => (id as usize) < p.enums.len(),
+        Ty::ArrayInt(0) | Ty::ArrayString(0) => false,
+        _ => true,
+    };
     // Declaration validation for hand-built/deserialized MIR (mirrors
     // HIR source checks): duplicate names/fields/variants, arity caps,
     // Unit fields/payloads, out-of-range Record/Enum ids, and direct
@@ -50,12 +59,6 @@ pub fn verify(p: &MirProgram) -> Result<()> {
             ));
         }
         let mut names = HashSet::new();
-        let ty_ok = |t: Ty| match t {
-            Ty::Record(id) => (id as usize) < p.structs.len(),
-            Ty::Enum(id) => (id as usize) < p.enums.len(),
-            Ty::ArrayInt(0) | Ty::ArrayString(0) => false,
-            _ => true,
-        };
         for d in &p.structs {
             if d.name.is_empty() || !names.insert(d.name.as_str()) {
                 return Err(err("duplicate or empty type declaration", d.span));
@@ -134,8 +137,40 @@ pub fn verify(p: &MirProgram) -> Result<()> {
         return Err(err("main must have signature fn main() -> Unit", main.span));
     }
     for f in &p.functions {
-        if f.name.is_empty() || f.name == "print" {
+        // M-3: function names must be source identifiers (not keywords)
+        // and must not collide with print or any static/dynamic builtin.
+        let ident = !f.name.is_empty()
+            && f.name
+                .bytes()
+                .next()
+                .map(|b| b.is_ascii_alphabetic() || b == b'_')
+                .unwrap_or(false)
+            && f.name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            && !matches!(
+                f.name.as_str(),
+                "fn" | "let"
+                    | "var"
+                    | "if"
+                    | "else"
+                    | "while"
+                    | "return"
+                    | "true"
+                    | "false"
+                    | "struct"
+                    | "enum"
+                    | "match"
+                    | "for"
+                    | "in"
+                    | "break"
+                    | "continue"
+            );
+        if !ident || crate::builtins::is_reserved_name(&f.name) {
             return Err(err(format!("invalid function name {}", f.name), f.span));
+        }
+        if !ty_ok(f.result) {
+            return Err(err("invalid function result type", f.span));
         }
         if f.effects.iter().any(|e| {
             !matches!(
@@ -178,8 +213,8 @@ pub fn verify(p: &MirProgram) -> Result<()> {
             }
         }
         for l in &f.locals {
-            if matches!(l.ty, Ty::ArrayInt(0) | Ty::ArrayString(0)) {
-                return Err(err("fixed array length must be positive", f.span));
+            if !ty_ok(l.ty) {
+                return Err(err("invalid local type", f.span));
             }
         }
         for (i, l) in f.locals.iter().enumerate() {
@@ -452,56 +487,6 @@ fn verify_fn(
         }
         Ok(())
     };
-    // B2 known-length analysis: a List temp's length is known only if
-    // constructed by list_int/list_string (0) then push_* in program
-    // order, or copied from a known-length temp. Any other builtin
-    // taking the list as an argument invalidates knowledge (mutation
-    // or escape), except read-only index/len/contains.
-    let mut known_len: HashMap<usize, usize> = HashMap::new();
-    // (block, instr) of Array constructions whose length is proven at
-    // that program point; later pushes through an alias cannot
-    // retroactively change the snapshot.
-    let mut array_len_ok: std::collections::HashSet<(usize, usize)> =
-        std::collections::HashSet::new();
-    for (bi, b) in f.blocks.iter().enumerate() {
-        for (ii, ins) in b.instrs.iter().enumerate() {
-            match &ins.kind {
-                InstrKind::Builtin { name, args } => {
-                    if name == "list_int" || name == "list_string" {
-                        if let Some(d) = ins.dest {
-                            known_len.insert(d, 0);
-                        }
-                    } else if name.starts_with("push_") {
-                        if let Some(a) = args.first() {
-                            if let Some(v) = known_len.get_mut(a) {
-                                *v += 1;
-                            }
-                        }
-                    } else if !(name.starts_with("index_") && !name.starts_with("index_set")
-                        || name.starts_with("len_")
-                        || name.starts_with("contains_"))
-                    {
-                        for a in args {
-                            known_len.remove(a);
-                        }
-                    }
-                }
-                InstrKind::Copy(src) => {
-                    if let (Some(d), Some(v)) = (ins.dest, known_len.get(src).copied()) {
-                        known_len.insert(d, v);
-                        let dest_n = match f.locals.get(d).map(|l| l.ty) {
-                            Some(Ty::ArrayInt(n)) | Some(Ty::ArrayString(n)) => Some(n as usize),
-                            _ => None,
-                        };
-                        if dest_n == Some(v) {
-                            array_len_ok.insert((bi, ii));
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
     let mut has_output = false;
     for (bi, b) in f.blocks.iter().enumerate() {
         for (ii, ins) in b.instrs.iter().enumerate() {
@@ -635,25 +620,12 @@ fn verify_fn(
                     };
                     if args.len() != params.len()
                         || args.iter().zip(&params).any(|(a, t)| {
-                            let at = ty_of(*a, ins.span).ok();
-                            // B2: Array locals are list-backed only for
-                            // read-only index/len/contains builtins. Mutating
-                            // builtins (push/index_set/...) on Array<T,N>
-                            // are rejected so the fixed-length contract
-                            // holds for hand-built/deserialized MIR too.
-                            let read_only = name.starts_with("index_")
-                                && !name.starts_with("index_set")
-                                || name.starts_with("len_")
-                                || name.starts_with("contains_");
-                            !(at == Some(*t)
-                                || (read_only
-                                    && at.map(|x| matches!(x, Ty::ArrayInt(_))).unwrap_or(false)
-                                    && *t == Ty::ListInt)
-                                || (read_only
-                                    && at
-                                        .map(|x| matches!(x, Ty::ArrayString(_)))
-                                        .unwrap_or(false)
-                                    && *t == Ty::ListString))
+                            // B2-2: shared predicate (exact, or Array
+                            // where List is expected for read-only
+                            // builtins only).
+                            !ty_of(*a, ins.span)
+                                .map(|at| crate::builtins::arg_compatible(name, at, *t))
+                                .unwrap_or(false)
                         })
                     {
                         return Err(err(
@@ -680,26 +652,14 @@ fn verify_fn(
                     None
                 }
             };
-            // B2: Array dest may only be constructed via Copy from a
-            // list temp of proven exact length N (literal construction),
-            // or Copy from an Array of the same N (exact type match,
-            // handled by d == t). Empty-list construction of Array<T,N>
-            // (N > 0) and unknown-length lists are rejected; an Array
-            // value may never be retyped as a mutable List dest.
-            let array_construct =
-                matches!(&ins.kind, InstrKind::Copy(_)) && array_len_ok.contains(&(bi, ii));
+            // B2-1: dest type must match the instruction type exactly.
+            // In particular an Array<T,N> dest is produced only by an
+            // exact-type instruction (array_from_list_*_N conversion,
+            // field_get/enum_payload/call returning Array<T,N>, or Copy
+            // from Array<T,N>); a List value is never retyped as Array
+            // or vice versa.
             match (dest_ty, instr_ty) {
-                (Some(d), Some(t))
-                    if d != t
-                        && !(array_construct
-                            && matches!(d, Ty::ArrayInt(_))
-                            && t == Ty::ListInt)
-                        && !(array_construct
-                            && matches!(d, Ty::ArrayString(_))
-                            && t == Ty::ListString) =>
-                {
-                    return Err(err("dest type mismatch", ins.span))
-                }
+                (Some(d), Some(t)) if d != t => return Err(err("dest type mismatch", ins.span)),
                 (None, Some(_)) => return Err(err("value instruction without dest", ins.span)),
                 (Some(_), None) => return Err(err("void instruction with dest", ins.span)),
                 _ => {}

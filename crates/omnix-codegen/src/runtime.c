@@ -755,6 +755,12 @@ static uint64_t list_push(uint64_t lv,uint64_t v,int64_t line,int64_t col){
 static uint64_t list_snapshot(uint64_t lv,int64_t line,int64_t col){
     omnix_list*l=L(lv); uint64_t nv=list_new(l->len?l->len:8,line,col);
     omnix_list*n=L(nv); n->len=l->len; memcpy(n->elems,l->elems,l->len*sizeof(uint64_t)); return nv;}
+/* B2-1: List -> Array<T,N> conversion: fresh copy (no mutable alias
+ * to the source list), trap OMX-RUNTIME-003 unless length is exactly N. */
+uint64_t omnix_array_from_list(uint64_t lv,int64_t n,int64_t line,int64_t col){
+    omnix_list*l=L(lv);
+    if(n<=0||l->len!=(uint64_t)n)omnix_trap(0,line,col);
+    return list_snapshot(lv,line,col);}
 B(snapshot_int)(uint64_t l,int64_t line,int64_t col){return list_snapshot(l,line,col);}
 B(snapshot_string)(uint64_t l,int64_t line,int64_t col){return list_snapshot(l,line,col);}
 B(snapshot_float)(uint64_t l,int64_t line,int64_t col){return list_snapshot(l,line,col);}

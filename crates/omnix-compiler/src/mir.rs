@@ -318,10 +318,17 @@ impl Builder {
             );
         }
         if list_ty != e.ty {
-            // Array value is list-backed; retype via copy to array local.
-            let a = self.temp(e.ty);
-            self.emit(Some(a), InstrKind::Copy(d), e.span);
-            a
+            // B2-1: convert via array_from_list_*_<n> (fresh copy,
+            // runtime length trap), never a retyping Copy.
+            let n = match e.ty {
+                Ty::ArrayInt(n) | Ty::ArrayString(n) => n,
+                _ => unreachable!(),
+            };
+            let conv = match e.ty {
+                Ty::ArrayInt(_) => format!("array_from_list_int_{n}"),
+                _ => format!("array_from_list_string_{n}"),
+            };
+            self.builtin_call(&conv, vec![d], e.ty, e.span)
         } else {
             d
         }
@@ -371,13 +378,14 @@ impl Builder {
             Ty::Int => self.emit(Some(d), InstrKind::Const(Value::Int(0)), span),
             Ty::UInt => self.emit(Some(d), InstrKind::Const(Value::UInt(0)), span),
             Ty::Float => self.emit(Some(d), InstrKind::Const(Value::Float(0.0)), span),
-            Ty::Bool | Ty::Unit => self.emit(Some(d), InstrKind::Const(Value::Bool(false)), span),
+            Ty::Bool => self.emit(Some(d), InstrKind::Const(Value::Bool(false)), span),
+            Ty::Unit => self.emit(Some(d), InstrKind::Const(Value::Unit), span),
             Ty::String => self.emit(
                 Some(d),
                 InstrKind::Const(Value::String(String::new())),
                 span,
             ),
-            Ty::ListInt | Ty::ArrayInt(_) => self.emit(
+            Ty::ListInt => self.emit(
                 Some(d),
                 InstrKind::Builtin {
                     name: "list_int".into(),
@@ -385,7 +393,7 @@ impl Builder {
                 },
                 span,
             ),
-            Ty::ListString | Ty::ArrayString(_) => self.emit(
+            Ty::ListString => self.emit(
                 Some(d),
                 InstrKind::Builtin {
                     name: "list_string".into(),
@@ -393,6 +401,60 @@ impl Builder {
                 },
                 span,
             ),
+            // B2-1: Array default is n element defaults converted via
+            // array_from_list_*_<n>, not an empty list retyped as Array.
+            Ty::ArrayInt(n) | Ty::ArrayString(n) => {
+                let (list_ty, ctor, push, conv) = if matches!(ty, Ty::ArrayInt(_)) {
+                    (
+                        Ty::ListInt,
+                        "list_int",
+                        "push_int",
+                        format!("array_from_list_int_{n}"),
+                    )
+                } else {
+                    (
+                        Ty::ListString,
+                        "list_string",
+                        "push_string",
+                        format!("array_from_list_string_{n}"),
+                    )
+                };
+                let list = self.temp(list_ty);
+                self.emit(
+                    Some(list),
+                    InstrKind::Builtin {
+                        name: ctor.into(),
+                        args: vec![],
+                    },
+                    span,
+                );
+                for _ in 0..n {
+                    let v = self.temp(list_ty.elem().unwrap());
+                    let elem_default = if matches!(ty, Ty::ArrayInt(_)) {
+                        Value::Int(0)
+                    } else {
+                        Value::String(String::new())
+                    };
+                    self.emit(Some(v), InstrKind::Const(elem_default), span);
+                    let u = self.temp(Ty::Unit);
+                    self.emit(
+                        Some(u),
+                        InstrKind::Builtin {
+                            name: push.into(),
+                            args: vec![list, v],
+                        },
+                        span,
+                    );
+                }
+                self.emit(
+                    Some(d),
+                    InstrKind::Builtin {
+                        name: conv,
+                        args: vec![list],
+                    },
+                    span,
+                );
+            }
             Ty::ListFloat => self.emit(
                 Some(d),
                 InstrKind::Builtin {
@@ -796,24 +858,18 @@ impl Builder {
                         Ty::ArrayString(_) => Ty::ListString,
                         t => t,
                     };
-                    let list_local = if list_ty != iter.ty {
-                        let d = self.temp(list_ty);
-                        self.emit(Some(d), InstrKind::Copy(list), s.span);
-                        d
-                    } else {
-                        list
-                    };
                     // QA-D3 specified semantics: for-in iterates a snapshot
                     // taken at entry; body mutation of the source list does
-                    // not affect iteration (oracle parity).
+                    // not affect iteration (oracle parity). B2-3: snapshot
+                    // directly on the Array local (read-only builtin),
+                    // no retyping Copy to a List local.
                     let snap_name = match list_ty {
                         Ty::ListInt => "snapshot_int",
                         Ty::ListString => "snapshot_string",
                         Ty::ListFloat => "snapshot_float",
                         _ => "snapshot_bool",
                     };
-                    let list_local =
-                        self.builtin_call(snap_name, vec![list_local], list_ty, s.span);
+                    let list_local = self.builtin_call(snap_name, vec![list], list_ty, s.span);
                     let len_name = match list_ty {
                         Ty::ListInt => "len_int",
                         Ty::ListString => "len_string",

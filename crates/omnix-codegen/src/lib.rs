@@ -617,7 +617,19 @@ impl Backend {
                 4
             }
         };
-        let out_bits = if let Some(rest) = name.strip_prefix("record_make_") {
+        let out_bits = if name.starts_with("array_from_list_int_")
+            || name.starts_with("array_from_list_string_")
+        {
+            // B2-1: runtime copy + exact-length trap (OMX-RUNTIME-003).
+            let n: i64 = name
+                .rsplit('_')
+                .next()
+                .and_then(|x| x.parse().ok())
+                .filter(|n| *n > 0)
+                .ok_or_else(|| err("bad array_from_list"))?;
+            let nv = b.ins().iconst(types::I64, n);
+            call_named(b, "omnix_array_from_list", vec![bits[0], nv])?
+        } else if let Some(rest) = name.strip_prefix("record_make_") {
             let rid: usize = rest.parse().map_err(|_| err("bad record_make"))?;
             let decl = self
                 .structs
@@ -833,6 +845,7 @@ pub fn compile_object(mir: &MirProgram, opts: &BuildOptions) -> Result<Vec<u8>> 
             ("omnix_tagged_payload", 3),
             ("omnix_tagged_err", 3),
             ("omnix_b_str_cmp", 4),
+            ("omnix_array_from_list", 4),
         ];
         for (n, arity) in helpers {
             used.push((n.to_string(), *arity));
@@ -923,38 +936,74 @@ fn find_cc() -> Option<String> {
     None
 }
 
-/// B7 cache hardening: create with 0700 (unix), reject symlinks and
-/// directories not owned by the current user.
+/// B7 cache base: OMNIX_CACHE_DIR if set, else $HOME/.cache/omnix-runtime-v1.
+/// The value must be non-empty and absolute; a set-but-invalid
+/// OMNIX_CACHE_DIR disables the cache rather than silently using HOME.
+/// On non-unix (Windows) the cache is disabled entirely until an ACL
+/// check exists: the runtime object is built fresh in the exclusive
+/// build directory on every build.
+fn cache_base_from(
+    omnix_cache_dir: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    #[cfg(not(unix))]
+    {
+        let _ = (omnix_cache_dir, home);
+        None
+    }
+    #[cfg(unix)]
+    {
+        if let Some(d) = omnix_cache_dir {
+            let d = PathBuf::from(d);
+            return (!d.as_os_str().is_empty() && d.is_absolute()).then_some(d);
+        }
+        let home = PathBuf::from(home?);
+        if home.as_os_str().is_empty() || !home.is_absolute() {
+            return None;
+        }
+        Some(home.join(".cache/omnix-runtime-v1"))
+    }
+}
+fn cache_base() -> Option<PathBuf> {
+    cache_base_from(
+        std::env::var_os("OMNIX_CACHE_DIR"),
+        std::env::var_os("HOME"),
+    )
+}
+/// B7 cache hardening (unix): the cache directory must not be a
+/// symlink, must have no group/other permission bits (mode & 0o077
+/// == 0), and must be owned by the same uid as its parent directory.
+/// A missing directory is created 0700 and then re-validated the same
+/// way. Anything else disables the cache for this build.
 fn secure_cache_dir(d: &Path) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
-        if let Ok(m) = std::fs::symlink_metadata(d) {
-            if m.file_type().is_symlink() || !m.is_dir() {
+        fn valid(d: &Path) -> bool {
+            let Ok(m) = std::fs::symlink_metadata(d) else {
+                return false;
+            };
+            if m.file_type().is_symlink() || !m.is_dir() || m.permissions().mode() & 0o077 != 0 {
                 return false;
             }
-            // Owner must match parent (HOME) owner; other-writable
-            // rejected. Group-writable by owner's group is accepted
-            // (umask 0007 environments), pre-planted other-owner dirs
-            // are not.
             let parent_uid = d
                 .parent()
                 .and_then(|p| std::fs::metadata(p).ok())
                 .map(|p| p.uid());
-            return m.permissions().mode() & 0o002 == 0
-                && parent_uid.map(|u| u == m.uid()).unwrap_or(false);
+            parent_uid.map(|u| u == m.uid()).unwrap_or(false)
+        }
+        if std::fs::symlink_metadata(d).is_ok() {
+            return valid(d);
         }
         if let Some(parent) = d.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        std::fs::DirBuilder::new().mode(0o700).create(d).is_ok()
+        std::fs::DirBuilder::new().mode(0o700).create(d).is_ok() && valid(d)
     }
     #[cfg(not(unix))]
     {
-        std::fs::create_dir_all(d).is_ok()
-            && std::fs::symlink_metadata(d)
-                .map(|m| m.is_dir() && !m.file_type().is_symlink())
-                .unwrap_or(false)
+        let _ = d;
+        false
     }
 }
 /// B7 integrity: FNV-1a digest of cached object bytes, stored in a
@@ -972,6 +1021,9 @@ fn cache_digest(bytes: &[u8]) -> u64 {
 }
 fn cache_integrity_ok(f: &Path) -> bool {
     let sidecar = f.with_extension("digest");
+    if !trusted_cache_file(f) || !trusted_cache_file(&sidecar) {
+        return false;
+    }
     let Ok(expected) = std::fs::read_to_string(&sidecar) else {
         return false;
     };
@@ -980,6 +1032,9 @@ fn cache_integrity_ok(f: &Path) -> bool {
     };
     expected.trim() == format!("{:016x}", cache_digest(&bytes))
 }
+/// A cache file (object or digest sidecar) is trusted only if it is a
+/// regular non-symlink file with no group/other permission bits and
+/// the same owner uid as its parent (cache) directory.
 fn trusted_cache_file(f: &Path) -> bool {
     match std::fs::symlink_metadata(f) {
         Ok(m) => {
@@ -993,16 +1048,60 @@ fn trusted_cache_file(f: &Path) -> bool {
                     .parent()
                     .and_then(|p| std::fs::metadata(p).ok())
                     .map(|p| p.uid());
-                if m.permissions().mode() & 0o002 != 0
+                if m.permissions().mode() & 0o077 != 0
                     || !parent_uid.map(|u| u == m.uid()).unwrap_or(false)
                 {
-                    return false; // other-writable or other-owner cache object
+                    return false;
                 }
             }
             true
         }
         Err(_) => false,
     }
+}
+/// Publish a freshly built runtime object into the cache: write the
+/// object and its digest sidecar to uniquely named temp files inside
+/// the cache directory (create_new, 0600 on unix), then rename each
+/// into place. There is no copy-to-final-name fallback; any cache
+/// error returns false and the caller links the fresh build-dir
+/// object instead of failing the build. Rename replaces a
+/// pre-existing object/sidecar name inside the owner-only cache dir
+/// without following it (a symlink's target is untouched, a directory
+/// makes the rename fail and the build falls back), which also
+/// self-heals caches written before the 0600 publish mode.
+fn publish_cache(cache_dir: &Path, rt_obj: &Path, built_obj: &Path, unique: &str) -> bool {
+    let sidecar = rt_obj.with_extension("digest");
+    let Ok(bytes) = std::fs::read(built_obj) else {
+        return false;
+    };
+    fn write_temp(path: &Path, bytes: &[u8]) -> bool {
+        use std::io::Write;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let Ok(mut f) = opts.open(path) else {
+            return false;
+        };
+        f.write_all(bytes).is_ok() && f.sync_all().is_ok()
+    }
+    let stem = rt_obj
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "runtime".into());
+    let tmp_obj = cache_dir.join(format!(".{stem}.tmp-{unique}"));
+    let tmp_sidecar = cache_dir.join(format!(".{stem}.digest.tmp-{unique}"));
+    let digest = format!("{:016x}\n", cache_digest(&bytes));
+    let ok = write_temp(&tmp_obj, &bytes)
+        && write_temp(&tmp_sidecar, digest.as_bytes())
+        && std::fs::rename(&tmp_obj, rt_obj).is_ok()
+        && std::fs::rename(&tmp_sidecar, &sidecar).is_ok();
+    let _ = std::fs::remove_file(&tmp_obj);
+    let _ = std::fs::remove_file(&tmp_sidecar);
+    ok && cache_integrity_ok(rt_obj)
 }
 
 /// Full pipeline: MIR -> object -> link with embedded runtime -> executable.
@@ -1048,45 +1147,55 @@ pub fn build_executable(mir: &MirProgram, out: &Path, opts: &BuildOptions) -> Re
     }
     // Runtime object cache: recompiling embedded runtime.c at -O2 was
     // ~95% of build time (G4 compile regression 8x vs G3). Cache keyed by
-    // runtime source + cc + flags; gc-sections drops unused builtins.
+    // runtime source + cc + cc version + target os/arch + flags;
+    // gc-sections drops unused builtins.
     let is_cl = Path::new(&cc)
         .file_stem()
         .map(|s| s == "cl")
         .unwrap_or(false);
+    // Cheap cc version probe for the cache key (cl has no --version and
+    // the cache is disabled on Windows anyway).
+    let cc_version = if is_cl {
+        String::new()
+    } else {
+        std::process::Command::new(&cc)
+            .arg("--version")
+            .output()
+            .map(|o| {
+                let mut v = String::from_utf8_lossy(&o.stdout).into_owned();
+                v.push_str(&String::from_utf8_lossy(&o.stderr));
+                v.truncate(1024);
+                v
+            })
+            .unwrap_or_default()
+    };
     let mut h: u64 = 0xcbf29ce484222325;
     for b in RUNTIME_C
         .bytes()
         .chain(cc.bytes())
-        .chain(b"v2-gc".iter().copied())
+        .chain(cc_version.bytes())
+        .chain(std::env::consts::OS.bytes())
+        .chain(std::env::consts::ARCH.bytes())
+        .chain(b"v3-gc".iter().copied())
     {
         h ^= b as u64;
         h = h.wrapping_mul(0x100000001b3);
     }
-    // B7: never fall back to predictable shared-temp cache. Without
-    // HOME/OMNIX_CACHE_DIR the runtime object is built fresh in the
-    // exclusive build dir and not reused.
-    let cache_dir = std::env::var_os("OMNIX_CACHE_DIR")
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache/omnix-runtime-v1"))
-        })
-        .filter(|d| secure_cache_dir(d));
-    let cache_dir = cache_dir.unwrap_or_else(|| dir.clone());
-    let rt_obj = cache_dir.join(format!(
-        "runtime-{h:016x}.{}",
-        if is_cl { "obj" } else { "o" }
-    ));
-    if rt_obj.exists() && trusted_cache_file(&rt_obj) && !cache_integrity_ok(&rt_obj) {
-        // Corrupt/stale cached object: drop it and rebuild into cache.
-        let _ = std::fs::remove_file(&rt_obj);
-        let _ = std::fs::remove_file(rt_obj.with_extension("digest"));
-    }
-    let rt_obj = if rt_obj.exists() && !trusted_cache_file(&rt_obj) {
-        dir.join(if is_cl { "runtime.obj" } else { "runtime.o" })
+    // B7: cache only in a validated owner-only directory under an
+    // absolute HOME/OMNIX_CACHE_DIR (unix); never a predictable
+    // shared-temp cache. Without a valid cache the runtime object is
+    // built fresh in the exclusive build dir and not reused, and any
+    // cache error falls back to that fresh object, not a hard failure.
+    let cache_dir = cache_base().filter(|d| secure_cache_dir(d));
+    let cached_obj = cache_dir.as_ref().map(|d| {
+        d.join(format!(
+            "runtime-{h:016x}.{}",
+            if is_cl { "obj" } else { "o" }
+        ))
+    });
+    let rt_obj = if let Some(cached) = cached_obj.clone().filter(|c| cache_integrity_ok(c)) {
+        cached
     } else {
-        rt_obj
-    };
-    if !rt_obj.exists() {
         let rt_src = dir.join("runtime.c");
         std::fs::write(&rt_src, RUNTIME_C).map_err(|e| err(e.to_string()))?;
         let tmp_obj = dir.join(if is_cl { "runtime.obj" } else { "runtime.o" });
@@ -1118,19 +1227,22 @@ pub fn build_executable(mir: &MirProgram, out: &Path, opts: &BuildOptions) -> Re
                 String::from_utf8_lossy(&o.stderr)
             )));
         }
-        // Publish atomically-ish; a racing build may win, either is valid
-        // (same cache key = same source/cc/flags).
-        if std::fs::rename(&tmp_obj, &rt_obj).is_err() && !rt_obj.exists() {
-            std::fs::copy(&tmp_obj, &rt_obj).map_err(|e| err(e.to_string()))?;
+        // Publish into the cache if possible; on any cache error link
+        // the fresh build-dir object.
+        match (&cache_dir, &cached_obj) {
+            (Some(cache), Some(cached))
+                if publish_cache(
+                    cache,
+                    cached,
+                    &tmp_obj,
+                    &format!("{}-{n}-{nonce:x}", std::process::id()),
+                ) =>
+            {
+                cached.clone()
+            }
+            _ => tmp_obj,
         }
-        // B7: publish integrity sidecar for the cached object.
-        if let Ok(bytes) = std::fs::read(&rt_obj) {
-            let _ = std::fs::write(
-                rt_obj.with_extension("digest"),
-                format!("{:016x}\n", cache_digest(&bytes)),
-            );
-        }
-    }
+    };
     let mut cmd = std::process::Command::new(&cc);
     if is_cl {
         cmd.arg("/nologo")
@@ -1169,4 +1281,128 @@ pub fn build_executable(mir: &MirProgram, out: &Path, opts: &BuildOptions) -> Re
         )));
     }
     Ok(out.to_path_buf())
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+
+    #[cfg(unix)]
+    fn temp_root(name: &str) -> PathBuf {
+        let d =
+            std::env::temp_dir().join(format!("omnix-cache-test-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn cache_base_requires_absolute_nonempty() {
+        // Relative or empty OMNIX_CACHE_DIR disables the cache (no HOME
+        // fallback); same for HOME. On non-unix the cache is disabled
+        // unconditionally until an ACL check exists.
+        assert_eq!(
+            cache_base_from(Some("relative/cache".into()), Some("/home/x".into())),
+            None
+        );
+        assert_eq!(
+            cache_base_from(Some("".into()), Some("/home/x".into())),
+            None
+        );
+        assert_eq!(cache_base_from(None, Some("".into())), None);
+        assert_eq!(cache_base_from(None, Some("relative".into())), None);
+        assert_eq!(cache_base_from(None, None), None);
+        #[cfg(unix)]
+        {
+            assert_eq!(
+                cache_base_from(Some("/var/cache/omnix".into()), None),
+                Some(PathBuf::from("/var/cache/omnix"))
+            );
+            assert_eq!(
+                cache_base_from(None, Some("/home/x".into())),
+                Some(PathBuf::from("/home/x/.cache/omnix-runtime-v1"))
+            );
+        }
+        #[cfg(not(unix))]
+        assert_eq!(
+            cache_base_from(Some("C:\\cache".into()), Some("C:\\Users\\x".into())),
+            None
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn secure_dir_and_trusted_file_modes() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = temp_root("modes");
+        let cache = root.join("cache");
+        assert!(secure_cache_dir(&cache), "created 0700 dir is secure");
+        assert_eq!(
+            std::fs::metadata(&cache).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        // Group/other bits on the directory disable the cache.
+        std::fs::set_permissions(&cache, std::fs::Permissions::from_mode(0o750)).unwrap();
+        assert!(!secure_cache_dir(&cache));
+        std::fs::set_permissions(&cache, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(secure_cache_dir(&cache));
+        // Symlinked cache dir is rejected.
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&cache, &link).unwrap();
+        assert!(!secure_cache_dir(&link));
+        // Files: 0600 trusted, 0644 not, symlink not.
+        let obj = cache.join("runtime-x.o");
+        std::fs::write(&obj, b"obj").unwrap();
+        std::fs::set_permissions(&obj, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!trusted_cache_file(&obj));
+        std::fs::set_permissions(&obj, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(trusted_cache_file(&obj));
+        let flink = cache.join("link.o");
+        std::os::unix::fs::symlink(&obj, &flink).unwrap();
+        assert!(!trusted_cache_file(&flink));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn publish_via_temp_rename_and_fallbacks() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = temp_root("publish");
+        let cache = root.join("cache");
+        assert!(secure_cache_dir(&cache));
+        let built = root.join("runtime.o");
+        std::fs::write(&built, b"fresh-object-bytes").unwrap();
+        let rt_obj = cache.join("runtime-abc.o");
+        assert!(publish_cache(&cache, &rt_obj, &built, "test1"));
+        assert!(cache_integrity_ok(&rt_obj));
+        assert_eq!(std::fs::read(&rt_obj).unwrap(), b"fresh-object-bytes");
+        assert_eq!(
+            std::fs::metadata(&rt_obj).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        // No temp files left behind.
+        assert_eq!(std::fs::read_dir(&cache).unwrap().count(), 2);
+        // Corrupt the object: integrity fails, republish self-heals.
+        std::fs::write(&rt_obj, b"corrupt").unwrap();
+        assert!(!cache_integrity_ok(&rt_obj));
+        assert!(publish_cache(&cache, &rt_obj, &built, "test2"));
+        assert!(cache_integrity_ok(&rt_obj));
+        // Pre-planted symlink sidecar: publish replaces the link, the
+        // target file is never written through.
+        let victim = root.join("victim");
+        std::fs::write(&victim, b"victim").unwrap();
+        let sidecar = rt_obj.with_extension("digest");
+        std::fs::remove_file(&sidecar).unwrap();
+        std::os::unix::fs::symlink(&victim, &sidecar).unwrap();
+        assert!(!cache_integrity_ok(&rt_obj));
+        assert!(publish_cache(&cache, &rt_obj, &built, "test3"));
+        assert_eq!(std::fs::read(&victim).unwrap(), b"victim");
+        assert!(cache_integrity_ok(&rt_obj));
+        // Object path occupied by a directory: publish fails cleanly
+        // (caller falls back to the fresh build-dir object).
+        let blocked = cache.join("runtime-blocked.o");
+        std::fs::create_dir(&blocked).unwrap();
+        assert!(!publish_cache(&cache, &blocked, &built, "test4"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

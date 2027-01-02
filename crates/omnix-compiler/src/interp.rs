@@ -74,6 +74,23 @@ impl<'a> Interpreter<'a> {
             .iter()
             .position(|f| f.name == name)
             .ok_or_else(|| err("OMX-RUNTIME-003", "unknown function", span))?;
+        // Malformed MIR (bypassing the verifier) traps instead of
+        // silently truncating arguments or accepting a wrong-length
+        // list where an Array<T,N> parameter is declared.
+        let mut params: Vec<crate::syntax::Ty> = Vec::new();
+        for i in &self.prog.functions[idx].params {
+            params.push(
+                self.prog.functions[idx]
+                    .locals
+                    .get(*i)
+                    .map(|l| l.ty)
+                    .ok_or_else(|| err("OMX-RUNTIME-003", "param local out of range", span))?,
+            );
+        }
+        if args.len() != params.len() || args.iter().zip(&params).any(|(v, t)| !array_len_ok(v, *t))
+        {
+            return Err(err("OMX-RUNTIME-003", "call argument mismatch", span));
+        }
         if self.depth >= 64 {
             return Err(err("OMX-LIMIT-007", "call depth limit exceeded", span));
         }
@@ -113,10 +130,14 @@ impl<'a> Interpreter<'a> {
                     }
                     InstrKind::Builtin { name, args } => {
                         let mut vals = Vec::new();
+                        let mut arg_tys = Vec::new();
                         for a in args {
                             vals.push(get(&locals, *a)?);
+                            arg_tys.push(f.locals.get(*a).map(|l| l.ty).ok_or_else(|| {
+                                err("OMX-RUNTIME-003", "local out of range", ins.span)
+                            })?);
                         }
-                        Some(self.builtin(name, vals, ins.span)?)
+                        Some(self.builtin(name, vals, &arg_tys, ins.span)?)
                     }
                     InstrKind::Call { name, args } => {
                         let mut vals = Vec::new();
@@ -163,10 +184,18 @@ impl<'a> Interpreter<'a> {
                     }
                 }
                 Terminator::Return(v) => {
-                    return Ok(match v {
+                    let value = match v {
                         Some(id) => locals.get(*id).cloned().flatten().unwrap_or(Value::Unit),
                         None => Value::Unit,
-                    })
+                    };
+                    if !array_len_ok(&value, f.result) {
+                        return Err(err(
+                            "OMX-RUNTIME-003",
+                            "return value length mismatch for Array result",
+                            block.span,
+                        ));
+                    }
+                    return Ok(value);
                 }
                 Terminator::Unreachable => {
                     return Err(err(
@@ -382,6 +411,16 @@ pub fn display(v: &Value) -> String {
         },
     }
 }
+/// B2-2: when the expected/declared type is Array<T,N>, the backing
+/// list value must have exactly N elements.
+fn array_len_ok(v: &Value, expected: crate::syntax::Ty) -> bool {
+    match (v, expected) {
+        (Value::ListInt(l), crate::syntax::Ty::ArrayInt(n)) => l.borrow().len() == n as usize,
+        (Value::ListString(l), crate::syntax::Ty::ArrayString(n)) => l.borrow().len() == n as usize,
+        (_, crate::syntax::Ty::ArrayInt(_)) | (_, crate::syntax::Ty::ArrayString(_)) => false,
+        _ => true,
+    }
+}
 fn as_int(v: &Value, span: Span) -> Result<i64> {
     match v {
         Value::Int(i) => Ok(*i),
@@ -404,10 +443,20 @@ fn res_err(e: String) -> Value {
     Value::ResultVal(Err(e))
 }
 impl<'a> Interpreter<'a> {
-    fn builtin(&mut self, name: &str, args: Vec<Value>, span: Span) -> Result<Value> {
-        // B6: malformed MIR traps here instead of silent no-op/default
-        // in individual arms: arity and argument types are checked
-        // against the builtin signature before dispatch.
+    fn builtin(
+        &mut self,
+        name: &str,
+        args: Vec<Value>,
+        arg_tys: &[crate::syntax::Ty],
+        span: Span,
+    ) -> Result<Value> {
+        // B6/B2-2: malformed MIR traps here instead of silent
+        // no-op/default in individual arms: arity, declared argument
+        // types (shared arg_compatible predicate, same as verifier)
+        // and value types/lengths are checked against the builtin
+        // signature before dispatch. An Array<T,N> value is a list of
+        // exactly N elements; record/enum array fields therefore work
+        // when the declared type is Array and trap on wrong length.
         let params: Option<Vec<crate::syntax::Ty>> =
             if let Some(spec) = crate::builtins::lookup(name) {
                 Some(spec.params.to_vec())
@@ -416,20 +465,36 @@ impl<'a> Interpreter<'a> {
                     .map(|d| d.0)
             };
         if let Some(params) = params {
-            if args.len() != params.len()
-                || args.iter().zip(&params).any(|(v, t)| {
-                    let vt = v.ty();
-                    // None/Err values carry placeholder element type.
-                    vt != *t
-                        && !(vt.option_elem().is_some() && t.option_elem().is_some())
-                        && !(vt.result_elem().is_some() && t.result_elem().is_some())
-                })
-            {
+            if args.len() != params.len() || arg_tys.len() != params.len() {
                 return Err(err(
                     "OMX-RUNTIME-003",
                     &format!("builtin argument mismatch for {name}"),
                     span,
                 ));
+            }
+            for ((v, declared), expected) in args.iter().zip(arg_tys).zip(&params) {
+                let vt = v.ty();
+                let value_ok = vt == *expected
+                    // Array value (list-backed) for Array parameter, or
+                    // Array declared local passed to read-only List param.
+                    || (matches!(expected, crate::syntax::Ty::ArrayInt(_))
+                        && vt == crate::syntax::Ty::ListInt)
+                    || (matches!(expected, crate::syntax::Ty::ArrayString(_))
+                        && vt == crate::syntax::Ty::ListString)
+                    // None/Err values carry placeholder element type.
+                    || (vt.option_elem().is_some() && expected.option_elem().is_some())
+                    || (vt.result_elem().is_some() && expected.result_elem().is_some());
+                if !crate::builtins::arg_compatible(name, *declared, *expected)
+                    || !value_ok
+                    || !array_len_ok(v, *expected)
+                    || !array_len_ok(v, *declared)
+                {
+                    return Err(err(
+                        "OMX-RUNTIME-003",
+                        &format!("builtin argument mismatch for {name}"),
+                        span,
+                    ));
+                }
             }
         } else if !name.starts_with("option_") && !name.starts_with("result_") {
             return Err(err(
@@ -1013,6 +1078,38 @@ impl<'a> Interpreter<'a> {
                 Value::ResultVal(Err(e)) => Value::String(e.clone()),
                 _ => return Err(err("OMX-RUNTIME-004", "error message of Ok", span)),
             },
+            n if n.starts_with("array_from_list_int_")
+                || n.starts_with("array_from_list_string_") =>
+            {
+                // B2-1: clone the list (no alias to the source) and
+                // trap unless its length is exactly N.
+                let want = n_parse(n, 4, span)?;
+                match &a[0] {
+                    Value::ListInt(l) if n.contains("_int_") => {
+                        let v = l.borrow().clone();
+                        if v.len() != want {
+                            return Err(err(
+                                "OMX-RUNTIME-003",
+                                "array conversion length mismatch",
+                                span,
+                            ));
+                        }
+                        Value::ListInt(Rc::new(RefCell::new(v)))
+                    }
+                    Value::ListString(l) if n.contains("_string_") => {
+                        let v = l.borrow().clone();
+                        if v.len() != want {
+                            return Err(err(
+                                "OMX-RUNTIME-003",
+                                "array conversion length mismatch",
+                                span,
+                            ));
+                        }
+                        Value::ListString(Rc::new(RefCell::new(v)))
+                    }
+                    _ => return Err(err("OMX-RUNTIME-003", "array conversion on non-list", span)),
+                }
+            }
             n if n.starts_with("record_make_") => {
                 let id = n_parse(n, 2, span)?;
                 Value::Record(id as u16, Rc::new(RefCell::new(args.clone())))

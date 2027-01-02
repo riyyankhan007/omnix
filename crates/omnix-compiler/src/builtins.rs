@@ -274,6 +274,8 @@ pub fn alias(name: &str, args: &[Ty]) -> Option<&'static str> {
         ("len", [ListString]) => "len_string",
         ("len", [ListFloat]) => "len_float",
         ("len", [ListBool]) => "len_bool",
+        ("len", [ArrayInt(_)]) => "len_int",
+        ("len", [ArrayString(_)]) => "len_string",
         ("len", [MapStringInt]) => "map_len_int",
         ("len", [MapStringString]) => "map_len_string",
         ("len", [String]) => "str_len",
@@ -287,6 +289,8 @@ pub fn alias(name: &str, args: &[Ty]) -> Option<&'static str> {
         ("get", [ListString, _]) => "get_string",
         ("get", [ListFloat, _]) => "get_float",
         ("get", [ListBool, _]) => "get_bool",
+        ("get", [ArrayInt(_), _]) => "get_int",
+        ("get", [ArrayString(_), _]) => "get_string",
         ("get", [MapStringInt, _]) => "map_get_int",
         ("get", [MapStringString, _]) => "map_get_string",
         ("set", [ListInt, _, _]) => "set_int",
@@ -299,6 +303,8 @@ pub fn alias(name: &str, args: &[Ty]) -> Option<&'static str> {
         ("sort", [ListString]) => "sort_string",
         ("contains", [ListInt, _]) => "contains_int",
         ("contains", [ListString, _]) => "contains_string",
+        ("contains", [ArrayInt(_), _]) => "contains_int",
+        ("contains", [ArrayString(_), _]) => "contains_string",
         ("contains", [MapStringInt, _]) => "map_contains_int",
         ("contains", [MapStringString, _]) => "map_contains_string",
         ("contains", [String, _]) => "str_contains",
@@ -376,9 +382,85 @@ pub fn dynamic_signature(
             let d = enums.get(id)?;
             Some((vec![Ty::Enum(id as u16)], d.variants.get(tag)?.1?, None))
         }
+        // B2: the only List -> Array conversion. The length is part of
+        // the builtin name, checked at runtime (trap OMX-RUNTIME-003 on
+        // mismatch) and the result is a fresh copy, so no mutable List
+        // alias to an Array value can be created through it.
+        ["array", "from", "list", "int", n] => {
+            let n = id_parse(n)?;
+            if n == 0 || n > u16::MAX as usize {
+                return None;
+            }
+            Some((
+                vec![Ty::ListInt],
+                Ty::ArrayInt(n as u16),
+                Some("allocation"),
+            ))
+        }
+        ["array", "from", "list", "string", n] => {
+            let n = id_parse(n)?;
+            if n == 0 || n > u16::MAX as usize {
+                return None;
+            }
+            Some((
+                vec![Ty::ListString],
+                Ty::ArrayString(n as u16),
+                Some("allocation"),
+            ))
+        }
         _ => None,
     }
 }
+/// Canonical decimal id: digits only, no sign, no leading zeros
+/// (except "0" itself), so each dynamic builtin has exactly one name.
 fn id_parse(s: &str) -> Option<usize> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) || (s.len() > 1 && s.starts_with('0'))
+    {
+        return None;
+    }
     s.parse().ok()
+}
+
+/// B2-2 shared argument compatibility, used by HIR, the MIR verifier
+/// (declared local types) and the interpreter (declared types plus a
+/// runtime length check on the value): exact type, or an Array<T,N>
+/// passed where List<T> is expected to a read-only builtin. Mutating
+/// builtins (push_*, index_set_*, set_*, pop_*, remove_*, sort_*)
+/// never accept an Array, and a List never satisfies an Array
+/// parameter (construction goes through array_from_list_*_<n>).
+pub fn arg_compatible(name: &str, actual: Ty, expected: Ty) -> bool {
+    if actual == expected {
+        return true;
+    }
+    let read_only = (name.starts_with("index_") && !name.starts_with("index_set"))
+        || name.starts_with("len_")
+        || name.starts_with("contains_")
+        || name.starts_with("get_")
+        || name.starts_with("snapshot_")
+        || name == "str_join";
+    read_only
+        && ((matches!(actual, Ty::ArrayInt(_)) && expected == Ty::ListInt)
+            || (matches!(actual, Ty::ArrayString(_)) && expected == Ty::ListString))
+}
+
+/// Names a user function may not take in MIR: `print`, every static
+/// builtin, and every canonical dynamic builtin name (record/enum
+/// machinery and array_from_list_*_<n>), whether or not the id it
+/// references exists in this program.
+pub fn is_reserved_name(name: &str) -> bool {
+    if name == "print" || lookup(name).is_some() {
+        return true;
+    }
+    let parts: Vec<&str> = name.split('_').collect();
+    match parts.as_slice() {
+        ["record", "make", id] | ["enum", "tag", id] => id_parse(id).is_some(),
+        ["field", "get", id, idx]
+        | ["field", "set", id, idx]
+        | ["enum", "make", id, idx]
+        | ["enum", "payload", id, idx] => id_parse(id).is_some() && id_parse(idx).is_some(),
+        ["array", "from", "list", "int", n] | ["array", "from", "list", "string", n] => {
+            id_parse(n).map(|n| n > 0).unwrap_or(false)
+        }
+        _ => false,
+    }
 }
