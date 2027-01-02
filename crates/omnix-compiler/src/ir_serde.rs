@@ -498,10 +498,12 @@ pub fn deserialize(bytes: &[u8]) -> Result<MirProgram> {
                 span: bspan,
             });
         }
+        let param_modes = vec![crate::syntax::Mode::Borrow; params.len()];
         functions.push(MirFunction {
             name,
             span,
             params,
+            param_modes,
             result,
             locals,
             blocks,
