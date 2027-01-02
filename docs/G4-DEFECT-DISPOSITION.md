@@ -185,3 +185,25 @@ Still open / not claimed: DEV-NATIVE-STEP (native CPU/output
 unbounded; **native execution is not safe for untrusted programs**),
 performance 3/5, atomic write G5, adversarial hash stress,
 exact-SHA CI for this candidate, G3 macOS check monitoring.
+
+## CI disposition 2027-01-02 (founder-approved push)
+
+- `21e2e14` (tree identical to local `fb8d378`): CI run 53292349232
+  8/9. Only failure `rust (windows-latest)` at clippy
+  `-D warnings`: `clippy::needless_bool` in `trusted_cache_file`,
+  because the `#[cfg(unix)]` permission/uid block vanishes on
+  non-unix. Reproduced locally with
+  `--target x86_64-pc-windows-msvc`.
+- `d3a1d8f` fix: `trusted_cache_file` trusts nothing on non-unix
+  (cache already disabled on Windows until an ACL check exists);
+  unix semantics unchanged. Clippy `-D warnings` clean locally on
+  linux, windows-msvc and apple-darwin targets. CI run 53293055036:
+  8 success (rust ubuntu/windows/macos, Python 3.11/3.12
+  ubuntu/windows, Python 3.12 macos), `test (macos-latest, 3.11)`
+  cancelled after 15 min queued with no steps run — runner queue,
+  not a test failure. Exact-SHA 9/9 still required; this
+  documentation commit re-triggers CI on identical code.
+- Fresh continuous 1h checksum stress on the `d3a1d8f` code tree
+  started 2027-01-02; results recorded outside the repo so the
+  candidate SHA does not move. G4 remains NO-GO pending exact-SHA
+  9/9, completed stress, and Astra independent review. No merge.
