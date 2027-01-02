@@ -179,7 +179,26 @@ static uint64_t gc_test_metadata_attempts=0, gc_test_metadata_allocs=0;
 #endif
 #ifdef OMNIX_ASAN
 extern void __asan_unpoison_memory_region(void const volatile *addr,size_t size);
+extern void __asan_poison_memory_region(void const volatile *addr,size_t size);
 #endif
+/* P0-3: swept blocks (slab-carved or free-list-retained malloc blocks)
+ * are poisoned so a dangling-pointer access traps under ASan instead
+ * of silently reading slab memory; unpoisoned on reuse. Payload only:
+ * headers stay accessible for free-list/registry bookkeeping. */
+static void gc_poison_payload(void *data,size_t size){
+#ifdef OMNIX_ASAN
+    if(size)__asan_poison_memory_region(data,size);
+#else
+    (void)data;(void)size;
+#endif
+}
+static void gc_unpoison_payload(void *data,size_t size){
+#ifdef OMNIX_ASAN
+    if(size)__asan_unpoison_memory_region(data,size);
+#else
+    (void)data;(void)size;
+#endif
+}
 static void gc_unpoison(uintptr_t lo,uintptr_t hi){
 #ifdef OMNIX_ASAN
     if(hi>lo)__asan_unpoison_memory_region((const void*)lo,(size_t)(hi-lo));
@@ -228,12 +247,15 @@ static size_t gc_index_count=0, gc_work_len=0;
 static uintptr_t gc_min_lo=0, gc_max_hi=0;
 static int gc_mark_overflow=0;
 static void gc_free_all(void){
-    while(gc_head){gc_block*n=gc_head->next;if(!gc_head->pad)free(gc_head);gc_head=n;}
+    /* P0-3 lifecycle: unpoison swept payloads/chunks before free so a
+     * later allocation reusing the address does not inherit stale
+     * ASan shadow poison. */
+    while(gc_head){gc_block*n=gc_head->next;if(!gc_head->pad){gc_unpoison_payload((void*)(gc_head+1),gc_head->size);free(gc_head);}gc_head=n;}
     for(int i=0;i<257;i++){
-        while(gc_free_buckets[i]){gc_block*n=gc_free_buckets[i]->next;if(!gc_free_buckets[i]->pad)free(gc_free_buckets[i]);gc_free_buckets[i]=n;}
-        while(gc_overflow_buckets[i]){gc_block*n=gc_overflow_buckets[i]->next;if(!gc_overflow_buckets[i]->pad)free(gc_overflow_buckets[i]);gc_overflow_buckets[i]=n;}
+        while(gc_free_buckets[i]){gc_block*n=gc_free_buckets[i]->next;if(!gc_free_buckets[i]->pad){gc_unpoison_payload((void*)(gc_free_buckets[i]+1),gc_free_buckets[i]->size);free(gc_free_buckets[i]);}gc_free_buckets[i]=n;}
+        while(gc_overflow_buckets[i]){gc_block*n=gc_overflow_buckets[i]->next;if(!gc_overflow_buckets[i]->pad){gc_unpoison_payload((void*)(gc_overflow_buckets[i]+1),gc_overflow_buckets[i]->size);free(gc_overflow_buckets[i]);}gc_overflow_buckets[i]=n;}
     }
-    while(gc_chunks){gc_chunk*n=gc_chunks->next;free(gc_chunks);gc_chunks=n;}
+    while(gc_chunks){gc_chunk*n=gc_chunks->next;gc_unpoison_payload(gc_chunks,GC_CHUNK_BYTES);free(gc_chunks);gc_chunks=n;}
     gc_chunk_cur=NULL;
     free(gc_meta);gc_meta=NULL;gc_index=NULL;gc_work=NULL;gc_index_count=0;gc_work_len=0;
     (void)gc_collections;(void)gc_aborted_collections;(void)gc_meta_fail_streak; /* diagnostics, read by tests */
@@ -357,13 +379,25 @@ static void gc_stack_bounds(uintptr_t *low,uintptr_t *high){
  * outside the known stack bounds) and aborts fail-closed, so ASan
  * builds that need reclamation must run with
  * detect_stack_use_after_return=0. */
-static uintptr_t gc_current_sp(uintptr_t marker_addr){
+#if defined(_MSC_VER)
+#define OMNIX_NOINLINE __declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+#define OMNIX_NOINLINE __attribute__((noinline))
+#else
+#define OMNIX_NOINLINE
+#endif
+/* P0-5: must stay non-inlined (incl. LTO/LTCG): on MSVC x64/ARM64 the
+ * scan bound is _AddressOfReturnAddress(); inlining into gc_collect
+ * would shift it to gc_collect's caller and skip gc_collect locals.
+ * Residual UNVERIFIED: Windows ARM64 compile/run, callee-saved vector
+ * regs (xmm6-15/d8-d15), glibc PTR_MANGLE rbp in jmp_buf. */
+static OMNIX_NOINLINE uintptr_t gc_current_sp(uintptr_t marker_addr){
     (void)marker_addr; /* used only on targets without an SP read below */
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
     uintptr_t sp;__asm__ volatile("mov %%rsp,%0":"=r"(sp));return sp;
 #elif defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__))
     uintptr_t sp;__asm__ volatile("mov %0,sp":"=r"(sp));return sp;
-#elif defined(_MSC_VER) && defined(_M_X64)
+#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_ARM64))
     return (uintptr_t)_AddressOfReturnAddress();
 #else
     return marker_addr;
@@ -411,7 +445,7 @@ static void gc_release_dead_chunks(void){
     gc_chunk **pp=&gc_chunks;
     while(*pp){
         gc_chunk *ch=*pp;
-        if(ch->used==SIZE_MAX){*pp=ch->next;free(ch);}
+        if(ch->used==SIZE_MAX){*pp=ch->next;gc_unpoison_payload(ch,GC_CHUNK_BYTES);free(ch);} /* P0-3: unpoison before chunk free */
         else pp=&ch->next;
     }
 }
@@ -472,6 +506,7 @@ static int gc_collect(void){
             live=live>UINT64_MAX-(uint64_t)b->size?UINT64_MAX:live+(uint64_t)b->size;
             b->next=NULL;*tail=b;tail=&b->next;marked++;
         }else if(b->pad){
+            gc_poison_payload((void*)(b+1),b->size);
             gc_chunk *ch=(gc_chunk*)(uintptr_t)b->pad;
             ch->dead++;
             if((uint64_t)b->size<=GC_FREE_CAP-gc_free_bytes){
@@ -484,6 +519,7 @@ static int gc_collect(void){
                 gc_overflow_bytes+=(uint64_t)b->size;
             }
         }else if((uint64_t)b->size<=GC_FREE_CAP-gc_free_bytes){
+            gc_poison_payload((void*)(b+1),b->size);
             size_t bi=gc_bucket(b->size);
             b->next=gc_free_buckets[bi];gc_free_buckets[bi]=b;
             gc_free_bytes+=(uint64_t)b->size;
@@ -529,6 +565,7 @@ static gc_block *gc_reuse_take(size_t n){
         gc_free_bytes-=(uint64_t)b->size;
     }
     if(b->pad)((gc_chunk*)(uintptr_t)b->pad)->dead--;
+    gc_unpoison_payload((void*)(b+1),b->size);
     return b;
 }
 /* Carve a small block from the current chunk, starting a new chunk
@@ -563,6 +600,7 @@ static void *omnix_alloc(size_t n,int64_t line,int64_t col){
         if(b){
             b->mark=1;b->next=gc_head;gc_head=b;gc_registered++;
             gc_live+=(uint64_t)b->size;gc_since+=(uint64_t)b->size;
+            memset((void*)(b+1),0,b->size); /* P0-4: no uninitialized slack for GC scan */
             return (void*)(b+1);
         }
     }
@@ -604,6 +642,7 @@ static void *omnix_alloc(size_t n,int64_t line,int64_t col){
     b->next=gc_head;gc_head=b;gc_registered++;
     gc_live+=(uint64_t)b->size; /* account capacity, not the request: sweep recomputes the same sum */
     gc_since=gc_since>UINT64_MAX-(uint64_t)b->size?UINT64_MAX:gc_since+(uint64_t)b->size;
+    memset((void*)(b+1),0,b->size); /* P0-4: zeroed slack, incl. reused blocks */
     return (void*)(b+1);
 }
 static omnix_string *str_new(const char *bytes,uint64_t len,int64_t line,int64_t col){
@@ -777,10 +816,15 @@ static uint64_t some_of(uint64_t v,uint64_t kind,int64_t line,int64_t col){
     return (uint64_t)(uintptr_t)tagged_new(1,v,kind,line,col);}
 static uint64_t none_of(uint64_t kind,int64_t line,int64_t col){
     return (uint64_t)(uintptr_t)tagged_new(0,0,kind,line,col);}
-B(pop_int)(uint64_t lv,int64_t line,int64_t col){omnix_list*l=L(lv);
-    return l->len?some_of(l->elems[--l->len],K_INT,line,col):none_of(K_INT,line,col);}
-B(pop_string)(uint64_t lv,int64_t line,int64_t col){omnix_list*l=L(lv);
-    return l->len?some_of(l->elems[--l->len],K_STRING,line,col):none_of(K_STRING,line,col);}
+static uint64_t list_pop(uint64_t lv,uint64_t kind,int64_t line,int64_t col){
+    omnix_list*l=L(lv);
+    if(!l->len)return none_of(kind,line,col);
+    uint64_t v=l->elems[--l->len];
+    l->elems[l->len]=0; /* P0-4: popped slot must not retain the value */
+    return some_of(v,kind,line,col);
+}
+B(pop_int)(uint64_t lv,int64_t line,int64_t col){return list_pop(lv,K_INT,line,col);}
+B(pop_string)(uint64_t lv,int64_t line,int64_t col){return list_pop(lv,K_STRING,line,col);}
 static uint64_t list_get(uint64_t lv,int64_t i,uint64_t kind,int trap,int64_t line,int64_t col){
     omnix_list*l=L(lv);
     if(i<0||(uint64_t)i>=l->len){ if(trap)omnix_trap(4,line,col); return none_of(kind,line,col); }
@@ -808,7 +852,8 @@ static uint64_t list_remove(uint64_t lv,int64_t i,uint64_t kind,int64_t line,int
     if(i<0||(uint64_t)i>=l->len)return none_of(kind,line,col);
     uint64_t v=l->elems[i];
     memmove(&l->elems[i],&l->elems[i+1],(l->len-(uint64_t)i-1)*sizeof(uint64_t));
-    l->len--; return some_of(v,kind,line,col);
+    l->len--; l->elems[l->len]=0; /* P0-4: clear duplicated tail */
+    return some_of(v,kind,line,col);
 }
 B(remove_int)(uint64_t l,uint64_t i,int64_t line,int64_t col){return list_remove(l,(int64_t)i,K_INT,line,col);}
 B(remove_string)(uint64_t l,uint64_t i,int64_t line,int64_t col){return list_remove(l,(int64_t)i,K_STRING,line,col);}
@@ -958,7 +1003,8 @@ static uint64_t map_remove(uint64_t mv,uint64_t kv,uint64_t kind,int64_t line,in
     if(i<0)return none_of(kind,line,col);
     uint64_t v=m->entries[i].val;
     memmove(&m->entries[i],&m->entries[i+1],(m->len-(uint64_t)i-1)*sizeof(omnix_entry));
-    m->len--;
+    m->len--; m->entries[m->len].key=NULL; m->entries[m->len].val=0; /* P0-4 tail */
+
     /* Reindex in place reusing the slot array: allocating a fresh index
      * per remove retained slot_cap*8 bytes per call in the arena. */
     memset(m->slots,0,omnix_checked_bytes(m->slot_cap,sizeof(uint64_t),0,line,col));

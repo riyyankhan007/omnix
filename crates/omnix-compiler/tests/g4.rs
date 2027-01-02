@@ -111,3 +111,56 @@ fn map_aliases_qa_d8() {
     let src = "fn main(){var m=map_string_string();map_put(m,\"a\",\"b\");print(contains(m,\"a\"));print(map_contains(m,\"a\"));match map_remove(m,\"a\"){Some(v)=>{print(v);}None=>{print(\"none\");}}print(map_len(m));}";
     assert_eq!(out(src), vec!["true", "true", "b", "0"]);
 }
+#[test]
+fn contract_metadata_without_enforcement_fails_verification() {
+    // P0-2: stripping the runtime assert checks while keeping contract
+    // metadata must not verify (assurance would claim MONITORED for a
+    // check that never executes).
+    let src =
+        "fn f(x:Int)->Int requires x!=0 ensures result>=0 {return -1;} fn main(){print(f(1));}";
+    let (_, mut mir) = compile(src, &Limits::default()).unwrap();
+    for f in &mut mir.functions {
+        for b in &mut f.blocks {
+            b.instrs.retain(|i| {
+                !matches!(&i.kind, omnix_compiler::mir::InstrKind::Builtin { name, .. } if name == "assert")
+            });
+        }
+    }
+    assert!(omnix_compiler::verify::verify(&mir).is_err());
+}
+#[test]
+fn contract_multi_return_and_fallthrough_enforcement() {
+    // P0-2: ensures cloned per return; stripping ONE return's assert
+    // (multi-return, early return, unit fallthrough) must fail verify,
+    // while the intact programs verify and run.
+    for src in [
+        "fn f(x:Int)->Int ensures result>=0 {if x>0{return x;} return 0;} fn main(){print(f(1));}",
+        "fn g(x:Int) ensures x>=0 {if x>0{return;} print(x);} fn main(){g(1);}",
+        "fn h(x:Int)->Int ensures result>=0 {while x>0{return x;} return 0;} fn main(){print(h(1));}",
+        "fn k(x:Int)->Int requires x!=0 ensures result>=0 {return x;} fn main(){print(k(1));}",
+    ] {
+        let (_, mut mir) = compile(src, &Limits::default()).unwrap();
+        assert!(omnix_compiler::verify::verify(&mir).is_ok(), "{src}");
+        // Remove exactly one contract assert from a contracted fn.
+        let mut removed = false;
+        for f in &mut mir.functions {
+            if f.contracts.is_empty() || removed {
+                continue;
+            }
+            for b in &mut f.blocks {
+                if let Some(pos) = b.instrs.iter().position(|i| {
+                    matches!(&i.kind, omnix_compiler::mir::InstrKind::Builtin { name, .. } if name == "assert")
+                }) {
+                    b.instrs.remove(pos);
+                    removed = true;
+                    break;
+                }
+            }
+        }
+        assert!(removed, "{src}");
+        assert!(
+            omnix_compiler::verify::verify(&mir).is_err(),
+            "stripped one assert must fail: {src}"
+        );
+    }
+}

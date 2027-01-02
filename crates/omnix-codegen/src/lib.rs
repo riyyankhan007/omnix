@@ -970,11 +970,39 @@ fn cache_base() -> Option<PathBuf> {
         std::env::var_os("HOME"),
     )
 }
+/// Effective uid without unsafe geteuid (crate forbids unsafe):
+/// create a uniquely named 0600 probe file inside `d`; its owner is
+/// the process euid. Probe is removed before returning. None if the
+/// directory is not writable by us (then it is not our cache).
+#[cfg(unix)]
+fn probe_euid(d: &Path) -> Option<u32> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    for _ in 0..16 {
+        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let probe = d.join(format!(".omnix-euid-probe-{}-{n}", std::process::id()));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true).mode(0o600);
+        match opts.open(&probe) {
+            Ok(f) => {
+                let uid = f.metadata().ok().map(|m| m.uid());
+                drop(f);
+                let _ = std::fs::remove_file(&probe);
+                return uid;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return None,
+        }
+    }
+    None
+}
 /// B7 cache hardening (unix): the cache directory must not be a
 /// symlink, must have no group/other permission bits (mode & 0o077
-/// == 0), and must be owned by the same uid as its parent directory.
-/// A missing directory is created 0700 and then re-validated the same
-/// way. Anything else disables the cache for this build.
+/// == 0), and must be owned by our effective uid (P0-1: comparing
+/// against the parent directory's uid is self-referential — an
+/// attacker-owned parent+cache pair passed). A missing directory is
+/// created 0700 and then re-validated the same way. Anything else
+/// disables the cache for this build.
 fn secure_cache_dir(d: &Path) -> bool {
     #[cfg(unix)]
     {
@@ -986,11 +1014,7 @@ fn secure_cache_dir(d: &Path) -> bool {
             if m.file_type().is_symlink() || !m.is_dir() || m.permissions().mode() & 0o077 != 0 {
                 return false;
             }
-            let parent_uid = d
-                .parent()
-                .and_then(|p| std::fs::metadata(p).ok())
-                .map(|p| p.uid());
-            parent_uid.map(|u| u == m.uid()).unwrap_or(false)
+            probe_euid(d).map(|u| u == m.uid()).unwrap_or(false)
         }
         if std::fs::symlink_metadata(d).is_ok() {
             return valid(d);
@@ -1034,7 +1058,7 @@ fn cache_integrity_ok(f: &Path) -> bool {
 }
 /// A cache file (object or digest sidecar) is trusted only if it is a
 /// regular non-symlink file with no group/other permission bits and
-/// the same owner uid as its parent (cache) directory. On non-unix
+/// owned by our effective uid (probe in its parent directory). On non-unix
 /// nothing is trusted: the cache is disabled there until an ACL
 /// check exists (see cache_base_from), so reuse must never happen.
 fn trusted_cache_file(f: &Path) -> bool {
@@ -1052,11 +1076,8 @@ fn trusted_cache_file(f: &Path) -> bool {
         if m.file_type().is_symlink() || !m.is_file() || m.len() == 0 {
             return false;
         }
-        let parent_uid = f
-            .parent()
-            .and_then(|p| std::fs::metadata(p).ok())
-            .map(|p| p.uid());
-        m.permissions().mode() & 0o077 == 0 && parent_uid.map(|u| u == m.uid()).unwrap_or(false)
+        let euid = f.parent().and_then(probe_euid);
+        m.permissions().mode() & 0o077 == 0 && euid.map(|u| u == m.uid()).unwrap_or(false)
     }
 }
 /// Publish a freshly built runtime object into the cache: write the
@@ -1193,8 +1214,30 @@ pub fn build_executable(mir: &MirProgram, out: &Path, opts: &BuildOptions) -> Re
             if is_cl { "obj" } else { "o" }
         ))
     });
-    let rt_obj = if let Some(cached) = cached_obj.clone().filter(|c| cache_integrity_ok(c)) {
-        cached
+    // P0-1 TOCTOU: never link the cache path directly. Verified bytes
+    // are read once and copied into the exclusive build directory;
+    // the linker only ever sees that private copy.
+    let cached_copy = cached_obj
+        .clone()
+        .and_then(|c| {
+            // Verify the exact bytes we copy, not a separate read.
+            if !trusted_cache_file(&c) || !trusted_cache_file(&c.with_extension("digest")) {
+                return None;
+            }
+            let expected = std::fs::read_to_string(c.with_extension("digest")).ok()?;
+            let bytes = std::fs::read(&c).ok()?;
+            (expected.trim() == format!("{:016x}", cache_digest(&bytes))).then_some(bytes)
+        })
+        .and_then(|bytes| {
+            let copy = dir.join(if is_cl {
+                "runtime-cached.obj"
+            } else {
+                "runtime-cached.o"
+            });
+            std::fs::write(&copy, &bytes).ok().map(|_| copy)
+        });
+    let rt_obj = if let Some(copy) = cached_copy {
+        copy
     } else {
         let rt_src = dir.join("runtime.c");
         std::fs::write(&rt_src, RUNTIME_C).map_err(|e| err(e.to_string()))?;

@@ -211,6 +211,42 @@ pub fn verify(p: &MirProgram) -> Result<()> {
             {
                 return Err(err("invalid contract obligation in IR", c.span));
             }
+            // P0-2 coupling: contract metadata must not outlive its
+            // enforcement. `requires` assert must be in the entry
+            // block; `ensures` assert must be in EVERY Return block
+            // (parser clones it per return incl. unit fallthrough),
+            // so stripping one return's check, or moving it into a
+            // dead/single branch, is rejected. Residual: inverted
+            // condition at same span needs typed ContractCheck (IR v3).
+            let has_assert = |b: &crate::mir::Block| {
+                b.instrs.iter().any(|i| {
+                    matches!(&i.kind, InstrKind::Builtin { name, .. } if name == "assert")
+                        && i.span.line == c.span.line
+                        && i.span.column == c.span.column
+                        && i.span.byte_offset == c.span.byte_offset
+                })
+            };
+            let enforced = if c.kind == "requires" {
+                f.blocks.first().is_some_and(has_assert)
+            } else {
+                let mut returns = 0usize;
+                let mut ok = true;
+                for b in &f.blocks {
+                    if matches!(b.term, Some(Terminator::Return(_))) {
+                        returns += 1;
+                        if !has_assert(b) {
+                            ok = false;
+                        }
+                    }
+                }
+                ok && returns > 0
+            };
+            if !enforced {
+                return Err(err(
+                    "contract obligation without runtime enforcement in IR",
+                    c.span,
+                ));
+            }
         }
         for l in &f.locals {
             if !ty_ok(l.ty) {

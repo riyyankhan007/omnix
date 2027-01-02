@@ -554,6 +554,27 @@ static void test_traps(void){
 }
 #endif
 
+/* P0-3/P0-4 regression: popped/removed tails cleared, fresh slack
+ * zeroed, swept slab payload poisoned under ASan. */
+static void test_p0_tail_and_slack(void){
+    uint64_t lv=omnix_b_list_string(LN,LN);
+    omnix_b_push_string(lv,(uint64_t)(uintptr_t)str_new("dead",4,LN,LN),LN,LN);
+    (void)omnix_b_pop_string(lv,LN,LN);
+    CHECK(L(lv)->elems[0]==0);
+    omnix_b_push_string(lv,(uint64_t)(uintptr_t)str_new("a",1,LN,LN),LN,LN);
+    omnix_b_push_string(lv,(uint64_t)(uintptr_t)str_new("b",1,LN,LN),LN,LN);
+    (void)omnix_b_remove_string(lv,0,LN,LN);
+    CHECK(L(lv)->elems[1]==0);
+    uint64_t mv=omnix_b_map_string_string(LN,LN);
+    omnix_b_map_put_string(mv,(uint64_t)(uintptr_t)str_new("k",1,LN,LN),
+                           (uint64_t)(uintptr_t)str_new("v",1,LN,LN),LN,LN);
+    (void)omnix_b_map_remove_string(mv,(uint64_t)(uintptr_t)str_new("k",1,LN,LN),LN,LN);
+    CHECK(M(mv)->entries[0].key==NULL&&M(mv)->entries[0].val==0);
+    uint64_t fresh=omnix_b_list_string(LN,LN);
+    for(int i=0;i<8;i++)CHECK(L(fresh)->elems[i]==0);
+    CHECK(gc_collect()==1);
+    check_invariants();
+}
 int main(int argc,char **argv){
     omnix_init_args(argc,argv);
     test_empty_and_direct_index();
@@ -565,9 +586,31 @@ int main(int argc,char **argv){
 #ifdef GC_TEST_FORK
     test_traps();
 #endif
+    test_p0_tail_and_slack();
     scrub_stack();
     CHECK(gc_collect()==1);
     check_invariants();
+    /* P0-3 lifecycle: swept payloads are poisoned; gc_free_all must
+     * unpoison before free so reallocating the same addresses does
+     * not inherit stale ASan shadow. Runs last: free_all tears down
+     * GC state. */
+    scrub_stack();
+    CHECK(gc_collect()==1);
+    gc_free_all();
+    {
+        char *big=(char*)malloc(GC_CHUNK_BYTES);
+        CHECK(big!=NULL);
+        memset(big,0x5a,GC_CHUNK_BYTES);
+        CHECK(big[0]==0x5a&&big[GC_CHUNK_BYTES-1]==0x5a);
+        free(big);
+        for(int i=0;i<256;i++){
+            char *q=(char*)malloc(64);
+            CHECK(q!=NULL);
+            memset(q,0x3c,64);
+            CHECK(q[63]==0x3c);
+            free(q);
+        }
+    }
     printf("gc_runtime_test: %d checks passed, %llu collections, %llu aborted, "
            "%llu metadata allocs, live=%llu free=%llu registered=%zu\n",
            checks,(unsigned long long)gc_collections,
