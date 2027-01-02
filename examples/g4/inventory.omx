@@ -1,0 +1,135 @@
+// inventory.omx -- stock levels, restocking, and valuation.
+//
+// Demonstrates: a struct, parallel lists, a MapStringInt name->row index,
+// set_int (with its Bool result), contains_int/contains_string, UInt and
+// Float values, while with break/continue, and Option matching.
+
+struct Item {
+    name: String,
+    quantity: Int,
+    price_cents: Int
+}
+
+fn stock_value(item: Item) -> Int {
+    return item.quantity * item.price_cents;
+}
+
+fn main() {
+    print("=== Inventory ===");
+
+    let warehouse_capacity: UInt = 500;
+    print("Warehouse capacity (units):");
+    print(warehouse_capacity);
+
+    var names: ListString = ["widget", "gadget", "sprocket", "gizmo"];
+    var quantities: ListInt = [12, 3, 40, 7];
+    var prices: ListInt = [499, 1299, 250, 899];
+
+    // Name -> row index, so lookups do not need a linear scan.
+    var index_of = map_string_int();
+    for i in range(0, len(names)) {
+        map_put(index_of, names[i], i);
+    }
+
+    print("Distinct products:");
+    print(len(map_keys(index_of)));
+
+    var total_units = 0;
+    var total_value_cents = 0;
+    for i in range(0, len(names)) {
+        let item = Item {
+            name: names[i],
+            quantity: quantities[i],
+            price_cents: prices[i]
+        };
+        var parts: ListString = [];
+        push_string(parts, item.name);
+        push_string(parts, "qty");
+        push_string(parts, int_to_string(item.quantity));
+        push_string(parts, "value_cents");
+        push_string(parts, int_to_string(stock_value(item)));
+        print(string_join(parts, " "));
+        total_units = total_units + item.quantity;
+        total_value_cents = total_value_cents + stock_value(item);
+    }
+    print("Total units:");
+    print(total_units);
+    print("Total value (cents):");
+    print(total_value_cents);
+    print("Average price (cents, Float):");
+    print(to_float(total_value_cents) / to_float(total_units));
+
+    // Low-stock report: scan with while, skipping healthy rows.
+    print("Low stock (quantity < 10):");
+    var i = 0;
+    while i < len(names) {
+        if quantities[i] >= 10 {
+            i = i + 1;
+            continue;
+        }
+        print(names[i]);
+        i = i + 1;
+    }
+
+    // Restock "gadget" through the map index; set_int reports success.
+    match map_get(index_of, "gadget") {
+        Some(row) => {
+            let ok = set_int(quantities, row, quantities[row] + 20);
+            if ok {
+                print("Restocked gadget, new quantity:");
+                print(quantities[row]);
+            } else {
+                print("Restock failed: row out of range");
+            }
+        }
+        None => {
+            print("gadget not found");
+        }
+    }
+
+    // A deliberately out-of-range write is rejected, not a crash.
+    let bad_write = set_int(quantities, 99, 1);
+    if bad_write {
+        print("Out-of-range set_int unexpectedly succeeded");
+    } else {
+        print("Out-of-range set_int correctly returned false");
+    }
+
+    // First product with more than 30 units, stopping early with break.
+    var found = "";
+    for name in names {
+        match map_get(index_of, name) {
+            Some(row) => {
+                if quantities[row] > 30 {
+                    found = name;
+                    break;
+                }
+            }
+            None => {
+                print("index missing for a listed product");
+            }
+        }
+    }
+    print("First product with quantity > 30:");
+    print(found);
+
+    if contains_string(names, "sprocket") {
+        print("sprocket stocked: yes");
+    } else {
+        print("sprocket stocked: no");
+    }
+    if contains_int(quantities, 40) {
+        print("some product has quantity 40: yes");
+    } else {
+        print("some product has quantity 40: no");
+    }
+
+    // Adding a brand-new product keeps every column in step.
+    push_string(names, "doohickey");
+    push_int(quantities, 5);
+    push_int(prices, 150);
+    map_put(index_of, "doohickey", len(names) - 1);
+    print("Products after adding doohickey:");
+    print(len(names));
+    print(string_join(names, ", "));
+}

@@ -1,0 +1,143 @@
+// student_records.omx -- a small class register.
+//
+// Demonstrates: struct declaration/literal/field access/field assignment,
+// an enum with payload and empty variants, parallel ListString/ListInt
+// columns, sort_int on a copy of the scores, get_string/get_int with
+// match on Option, to_float for the average, and if/else-if grading.
+
+struct Student {
+    name: String,
+    score: Int,
+    passed: Bool
+}
+
+enum Standing {
+    Honours(Int),
+    Pass,
+    Fail
+}
+
+fn grade(score: Int) -> String {
+    if score >= 90 {
+        return "A";
+    } else if score >= 80 {
+        return "B";
+    } else if score >= 70 {
+        return "C";
+    } else if score >= 60 {
+        return "D";
+    } else {
+        return "F";
+    }
+}
+
+fn standing_of(student: Student) -> Standing {
+    if student.score >= 90 {
+        return Standing.Honours(student.score);
+    } else if student.passed {
+        return Standing.Pass;
+    } else {
+        return Standing.Fail;
+    }
+}
+
+fn describe(student: Student) {
+    var parts: ListString = [];
+    push_string(parts, student.name);
+    push_string(parts, "score");
+    push_string(parts, int_to_string(student.score));
+    push_string(parts, "grade");
+    push_string(parts, grade(student.score));
+    print(string_join(parts, " "));
+    match standing_of(student) {
+        Standing.Honours(points) => {
+            print("  standing: honours");
+            print(points);
+        }
+        Standing.Pass => {
+            print("  standing: pass");
+        }
+        Standing.Fail => {
+            print("  standing: fail");
+        }
+    }
+}
+
+fn main() {
+    print("=== Student Records ===");
+
+    // One student as a struct; a re-mark updates a field in place.
+    var featured = Student { name: "Asha", score: 88, passed: true };
+    print("Featured student before re-mark:");
+    describe(featured);
+    featured.score = 92;
+    print("Featured student after re-mark:");
+    describe(featured);
+
+    // The whole class as parallel columns (no list-of-struct type in G4).
+    var names: ListString = ["Asha", "Bala", "Chitra", "Dev", "Esha"];
+    var scores: ListInt = [92, 78, 85, 64, 97];
+
+    print("Class size:");
+    print(len(names));
+
+    var total = 0;
+    var top_index = 0;
+    var top_score = 0;
+    for i in range(0, len(names)) {
+        match get_string(names, i) {
+            Some(name) => {
+                match get_int(scores, i) {
+                    Some(score) => {
+                        let student = Student {
+                            name: name,
+                            score: score,
+                            passed: score >= 60
+                        };
+                        describe(student);
+                        total = total + score;
+                        if score > top_score {
+                            top_score = score;
+                            top_index = i;
+                        }
+                    }
+                    None => {
+                        print("missing score");
+                    }
+                }
+            }
+            None => {
+                print("missing name");
+            }
+        }
+    }
+
+    print("Total score:");
+    print(total);
+    print("Average score:");
+    print(to_float(total) / to_float(len(scores)));
+
+    print("Top scorer:");
+    print(names[top_index]);
+    print("Top score:");
+    print(top_score);
+
+    // Median from a sorted copy so the register order is preserved.
+    var sorted: ListInt = [];
+    for score in scores {
+        push_int(sorted, score);
+    }
+    sort_int(sorted);
+    print("Sorted scores:");
+    for score in sorted {
+        print(score);
+    }
+    print("Median score:");
+    print(sorted[len(sorted) / 2]);
+
+    if contains_string(names, "Chitra") {
+        print("Chitra is enrolled: yes");
+    } else {
+        print("Chitra is enrolled: no");
+    }
+}

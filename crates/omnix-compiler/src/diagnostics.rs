@@ -101,10 +101,10 @@ impl Limits {
             ("max_ast_depth", self.max_ast_depth),
             ("max_expr_depth", self.max_expr_depth),
         ] {
-            if v == 0 {
+            if v == 0 || (name == "max_string_bytes" && v > i64::MAX as usize) {
                 return Err(Diagnostic::new(
                     "OMX-LIMIT-000",
-                    format!("limit {name} must be a positive integer"),
+                    format!("limit {name} must be a positive integer within i64 range"),
                     Span::default(),
                 ));
             }

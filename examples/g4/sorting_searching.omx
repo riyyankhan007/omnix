@@ -1,0 +1,131 @@
+// sorting_searching.omx -- generate, sort, and search a list of Ints.
+//
+// Demonstrates: a deterministic pseudo-random generator (fixed seed, so
+// the output never changes), sort_int, contains_int, a hand-written
+// binary search over get_int/OptionInt, range loops, and break/continue.
+
+fn binary_search(xs: ListInt, target: Int) -> Int {
+    // Returns the index of target, or -1 when it is absent.
+    var lo = 0;
+    var hi = len(xs) - 1;
+    while lo <= hi {
+        let mid = (lo + hi) / 2;
+        match get_int(xs, mid) {
+            Some(value) => {
+                if value == target {
+                    return mid;
+                } else if value < target {
+                    lo = mid + 1;
+                } else {
+                    hi = mid - 1;
+                }
+            }
+            None => {
+                return -1;
+            }
+        }
+    }
+    return -1;
+}
+
+fn print_list(label: String, xs: ListInt) {
+    print(label);
+    var parts: ListString = [];
+    for x in xs {
+        push_string(parts, int_to_string(x));
+    }
+    print(string_join(parts, " "));
+}
+
+fn main() {
+    print("=== Sorting and Searching ===");
+
+    // Deterministic values from a small linear congruential generator.
+    var numbers: ListInt = [];
+    var state = 42;
+    for i in range(0, 20) {
+        state = (state * 1103515245 + 12345) % 10007;
+        push_int(numbers, state);
+    }
+    print("Generated count:");
+    print(len(numbers));
+    print_list("Before sorting:", numbers);
+
+    sort_int(numbers);
+    print_list("After sorting:", numbers);
+
+    print("Minimum:");
+    print(numbers[0]);
+    print("Maximum:");
+    print(numbers[len(numbers) - 1]);
+    print("Median:");
+    print(numbers[len(numbers) / 2]);
+
+    var sum = 0;
+    for n in numbers {
+        sum = sum + n;
+    }
+    print("Sum:");
+    print(sum);
+    print("Mean:");
+    print(to_float(sum) / to_float(len(numbers)));
+
+    // Search for a value that is present (the median) and one that is not.
+    let present = numbers[len(numbers) / 2];
+    print("Binary search for the median value:");
+    print(present);
+    print("Found at index:");
+    print(binary_search(numbers, present));
+
+    print("Binary search for -7 (absent):");
+    print(binary_search(numbers, -7));
+
+    if contains_int(numbers, present) {
+        print("contains_int(median): yes");
+    } else {
+        print("contains_int(median): no");
+    }
+    if contains_int(numbers, -7) {
+        print("contains_int(-7): yes");
+    } else {
+        print("contains_int(-7): no");
+    }
+
+    // Count evens, skipping multiples of 3 with continue, and stop the
+    // scan for the first value over 9000 with break.
+    var evens = 0;
+    for n in numbers {
+        if n % 3 == 0 {
+            continue;
+        }
+        if n % 2 == 0 {
+            evens = evens + 1;
+        }
+    }
+    print("Even values that are not multiples of 3:");
+    print(evens);
+
+    var first_big = -1;
+    for n in numbers {
+        if n > 9000 {
+            first_big = n;
+            break;
+        }
+    }
+    print("First value over 9000 (-1 if none):");
+    print(first_big);
+
+    // Verify the list really is in non-decreasing order.
+    var sorted_ok = true;
+    for i in range(1, len(numbers)) {
+        if numbers[i] < numbers[i - 1] {
+            sorted_ok = false;
+            break;
+        }
+    }
+    if sorted_ok {
+        print("Sorted order verified: yes");
+    } else {
+        print("Sorted order verified: no");
+    }
+}

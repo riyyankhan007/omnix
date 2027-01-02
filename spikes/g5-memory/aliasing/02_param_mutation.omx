@@ -1,0 +1,11 @@
+// G4: 4 (callee mutates caller's list). Borrow-by-default value
+// semantics: compile error unless parameter is declared inout/mut.
+// LOUD change (diagnostic), but breaks every mutating-helper API.
+fn bump(xs: ListInt) {
+    push_int(xs, 99);
+}
+fn main() {
+    var a: ListInt = [1, 2, 3];
+    bump(a);
+    print(len(a));
+}

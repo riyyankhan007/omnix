@@ -1,0 +1,170 @@
+// task_manager.omx -- add, complete, prioritise, and persist tasks.
+//
+// Demonstrates: a struct with field assignment, an enum for status with
+// match (including the _ wildcard), parallel ListString/ListInt columns
+// (done is 0/1 because G4 has no ListBool), set_int, and saving/loading
+// via write_file/read_file. Fixed filename: "g4_tasks.txt".
+// Fully deterministic: no read_line/arg/env input is used.
+
+struct Task {
+    title: String,
+    priority: Int,
+    done: Bool
+}
+
+enum Status {
+    Todo,
+    Doing,
+    Done
+}
+
+fn status_label(status: Status) -> String {
+    match status {
+        Status.Todo => {
+            return "todo";
+        }
+        Status.Doing => {
+            return "doing";
+        }
+        _ => {
+            return "done";
+        }
+    }
+}
+
+fn main() {
+    print("=== Task Manager ===");
+
+    // A single task as a struct, moved through its lifecycle.
+    var featured = Task { title: "Ship Omnix G4", priority: 1, done: false };
+    var featured_status = Status.Todo;
+    print("Featured task:");
+    print(featured.title);
+    print(status_label(featured_status));
+    featured_status = Status.Doing;
+    print(status_label(featured_status));
+    featured.done = true;
+    featured_status = Status.Done;
+    print(status_label(featured_status));
+    if featured.done {
+        print("Featured task done: yes");
+    } else {
+        print("Featured task done: no");
+    }
+
+    // The task list as parallel columns.
+    var titles: ListString = [
+        "Write G4 demos",
+        "Review compiler output",
+        "Update README",
+        "Run benchmarks",
+        "Tag release"
+    ];
+    var priorities: ListInt = [1, 2, 3, 2, 1];
+    var done_flags: ListInt = [1, 0, 0, 0, 0];
+
+    push_string(titles, "Celebrate");
+    push_int(priorities, 3);
+    push_int(done_flags, 0);
+
+    print("Total tasks:");
+    print(len(titles));
+
+    // Complete "Update README" (row 2) through set_int.
+    let updated = set_int(done_flags, 2, 1);
+    if updated {
+        print("Marked 'Update README' done");
+    } else {
+        print("Could not mark task done");
+    }
+
+    var completed = 0;
+    print("All tasks (title priority done):");
+    for i in range(0, len(titles)) {
+        var parts: ListString = [];
+        push_string(parts, titles[i]);
+        push_string(parts, "priority");
+        push_string(parts, int_to_string(priorities[i]));
+        push_string(parts, "done");
+        push_string(parts, int_to_string(done_flags[i]));
+        print(string_join(parts, " "));
+        if done_flags[i] == 1 {
+            completed = completed + 1;
+        }
+    }
+    print("Completed:");
+    print(completed);
+    print("Remaining:");
+    print(len(titles) - completed);
+    print("Completion percent:");
+    print(to_float(completed) * 100.0 / to_float(len(titles)));
+
+    // Highest-priority unfinished task (smallest priority number).
+    var next_title = "";
+    var next_priority = 99;
+    for i in range(0, len(titles)) {
+        if done_flags[i] == 1 {
+            continue;
+        }
+        if priorities[i] < next_priority {
+            next_priority = priorities[i];
+            next_title = titles[i];
+        }
+    }
+    print("Next task to do:");
+    print(next_title);
+    print("Its priority:");
+    print(next_priority);
+
+    // Persist as "title|priority|done" lines, then load and verify.
+    var lines: ListString = [];
+    for i in range(0, len(titles)) {
+        var parts: ListString = [];
+        push_string(parts, titles[i]);
+        push_string(parts, int_to_string(priorities[i]));
+        push_string(parts, int_to_string(done_flags[i]));
+        push_string(lines, string_join(parts, "|"));
+    }
+    let path = "g4_tasks.txt";
+    match write_file(path, string_join(lines, "\n")) {
+        Ok(bytes_written) => {
+            print("Saved tasks to:");
+            print(path);
+            print("Bytes written:");
+            print(bytes_written);
+        }
+        Err(message) => {
+            print("Could not save tasks:");
+            print(message);
+        }
+    }
+
+    match read_file(path) {
+        Ok(contents) => {
+            let loaded = string_split(contents, "\n");
+            print("Loaded task lines:");
+            print(len(loaded));
+            for line in loaded {
+                let fields = string_split(line, "|");
+                if len(fields) == 3 {
+                    var parts: ListString = [];
+                    push_string(parts, fields[0]);
+                    push_string(parts, "priority");
+                    push_string(parts, fields[1]);
+                    push_string(parts, "done");
+                    push_string(parts, fields[2]);
+                    print(string_join(parts, " "));
+                }
+            }
+            if contains_string(titles, "Tag release") {
+                print("'Tag release' is on the list: yes");
+            } else {
+                print("'Tag release' is on the list: no");
+            }
+        }
+        Err(message) => {
+            print("Could not load tasks:");
+            print(message);
+        }
+    }
+}

@@ -1,0 +1,159 @@
+// json_subset_parser.omx -- parse a flat JSON object (string/Int values).
+//
+// G4 has no character indexing, so this parser works by splitting:
+// fields on ",", key/value on ":", and quoted text on '"'. It handles
+// one flat object such as {"name":"ada","age":36,"score":98} and
+// reports anything outside that subset as an Err/None instead of
+// crashing. Demonstrates ResultString/ResultInt/OptionString matching,
+// string_contains, get_string, and declared Option/Result types.
+
+fn unquote(text: String) -> OptionString {
+    // '"ada"' -> Some("ada"); anything unquoted -> None.
+    let pieces = string_split(text, "\"");
+    if len(pieces) >= 3 {
+        return get_string(pieces, 1);
+    }
+    let missing: OptionString = None;
+    return missing;
+}
+
+fn parse_int_value(text: String) -> ResultInt {
+    // '36}' or '36' -> Ok(36); non-numeric text -> Err from string_to_int.
+    let pieces = string_split(text, "}");
+    match get_string(pieces, 0) {
+        Some(head) => {
+            return string_to_int(head);
+        }
+        None => {
+            let failure: ResultInt = Err("empty value");
+            return failure;
+        }
+    }
+}
+
+fn parse_object(json: String) -> ResultString {
+    if string_contains(json, "{") {
+        if string_contains(json, "}") {
+            let ok: ResultString = Ok("flat object");
+            return ok;
+        }
+    }
+    let failure: ResultString = Err("not a JSON object");
+    return failure;
+}
+
+fn main() {
+    print("=== JSON Subset Parser ===");
+
+    let json = "{\"name\":\"ada\",\"age\":36,\"score\":98,\"city\":\"bengaluru\"}";
+    print("Input:");
+    print(json);
+
+    match parse_object(json) {
+        Ok(kind) => {
+            print("Recognised as:");
+            print(kind);
+        }
+        Err(message) => {
+            print("Parse error:");
+            print(message);
+        }
+    }
+
+    var string_fields = 0;
+    var int_fields = 0;
+    var int_total = 0;
+
+    let fields = string_split(json, ",");
+    print("Field count:");
+    print(len(fields));
+
+    for field in fields {
+        let pair = string_split(field, ":");
+        if len(pair) != 2 {
+            print("Skipping malformed field:");
+            print(field);
+            continue;
+        }
+        match unquote(pair[0]) {
+            Some(key) => {
+                if string_contains(pair[1], "\"") {
+                    match unquote(pair[1]) {
+                        Some(value) => {
+                            var parts: ListString = [];
+                            push_string(parts, key);
+                            push_string(parts, "(string)");
+                            push_string(parts, value);
+                            print(string_join(parts, " "));
+                            string_fields = string_fields + 1;
+                        }
+                        None => {
+                            print("Unquoted string value for key:");
+                            print(key);
+                        }
+                    }
+                } else {
+                    match parse_int_value(pair[1]) {
+                        Ok(value) => {
+                            var parts: ListString = [];
+                            push_string(parts, key);
+                            push_string(parts, "(int)");
+                            push_string(parts, int_to_string(value));
+                            print(string_join(parts, " "));
+                            int_fields = int_fields + 1;
+                            int_total = int_total + value;
+                        }
+                        Err(message) => {
+                            print("Bad integer value for key:");
+                            print(key);
+                            print(message);
+                        }
+                    }
+                }
+            }
+            None => {
+                print("Field without a quoted key:");
+                print(field);
+            }
+        }
+    }
+
+    print("String fields:");
+    print(string_fields);
+    print("Integer fields:");
+    print(int_fields);
+    print("Sum of integer values:");
+    print(int_total);
+
+    // Inputs outside the subset are rejected cleanly.
+    match parse_object("[1,2,3]") {
+        Ok(kind) => {
+            print("Array unexpectedly accepted as:");
+            print(kind);
+        }
+        Err(message) => {
+            print("Array rejected as expected:");
+            print(message);
+        }
+    }
+    match string_to_int("not-a-number") {
+        Ok(value) => {
+            print("Bad integer unexpectedly parsed:");
+            print(value);
+        }
+        Err(message) => {
+            print("Bad integer handled as Err:");
+            print(message);
+        }
+    }
+    let parsed: ResultInt = string_to_int("2026");
+    match parsed {
+        Ok(value) => {
+            print("string_to_int(\"2026\") =");
+            print(value);
+        }
+        Err(message) => {
+            print(message);
+        }
+    }
+}

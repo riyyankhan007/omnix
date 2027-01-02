@@ -1,0 +1,11 @@
+// G4: 2. Note `let` does not protect the value: b is immutable as a
+// binding, but the aliased list is still mutable through it. Value
+// semantics must decide whether `let b = a; push_int(b, ..)` is a
+// compile error (let = deeply immutable) or a COW copy (prints 1).
+// Either is a change; the first is LOUD, the second SILENT.
+fn main() {
+    var a: ListInt = [1];
+    let b = a;
+    push_int(b, 2);
+    print(len(a));
+}

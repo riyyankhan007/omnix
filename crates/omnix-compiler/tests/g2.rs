@@ -142,7 +142,7 @@ fn hir_mir_dumps_typed() {
     let (hir, mir) = compile("fn main(){let x:Int=1+2;print(x);} ", &Limits::default()).unwrap();
     assert!(omnix_compiler::hir::dump_hir(&hir).contains("Int"));
     let dump = omnix_compiler::mir::dump_mir(&mir);
-    assert!(dump.contains("mir version 1") && dump.contains("bb0"));
+    assert!(dump.contains("mir version 2") && dump.contains("bb0"));
 }
 #[test]
 fn verifier_rejects_malformed_ir() {
@@ -286,4 +286,85 @@ fn diagnostic_json_schema() {
     let d = compile("fn main(){print(nope);}", &Limits::default()).unwrap_err();
     let j = d.to_json();
     assert!(j.contains("\"schema_version\": 1") && j.contains("OMX-RESOLVE-001"));
+}
+
+/// Regression (G4 stabilization, Windows CI run 52285829545): deeply
+/// nested unary/call/block/else-if/record/enum/match constructs must
+/// produce OMX-LIMIT-006 (or compile when within limits), never a
+/// main-thread stack overflow. Windows debug main stack is 1 MiB and
+/// unoptimized frames overflowed at depth ~42 before the fix.
+#[test]
+fn deep_nesting_stack_safe() {
+    // Beyond-limit chains: deterministic diagnostic, parity with Python.
+    for src in [
+        format!("fn main(){{print({}true);}}", "!".repeat(500)),
+        format!("fn main(){{print({}1);}}", "-".repeat(500)),
+        format!(
+            "fn f(x:Int)->Int{{return x;}} fn main(){{print({}1{});}}",
+            "f(".repeat(500),
+            ")".repeat(500)
+        ),
+        format!(
+            "fn main(){{{}print(1);{}}}",
+            "if true{".repeat(500),
+            "}".repeat(500)
+        ),
+        "fn main(){".to_string() + &"if false{print(0);}else ".repeat(500) + "{print(1);}}",
+        format!(
+            "struct R{{v:Int}} fn main(){{let x={}1{};}}",
+            "R{v:".repeat(200),
+            "}".repeat(200)
+        ),
+        format!(
+            "enum E{{A(Int)}} fn main(){{let x={}1{};}}",
+            "E.A(".repeat(200),
+            ")".repeat(200)
+        ),
+        format!(
+            "fn main(){{print({}1{});}}",
+            "match true{true=>".repeat(200),
+            ",false=>0}".repeat(200)
+        ),
+        format!(
+            "fn main(){{print({}1{});}}",
+            "-(".repeat(200),
+            ")".repeat(200)
+        ),
+        format!(
+            "fn f(x:{})->Int{{return 0;}} fn main(){{}}",
+            "List<".repeat(200) + "Int" + &">".repeat(200)
+        ),
+    ] {
+        let code = err_code(&src);
+        assert!(
+            code == "OMX-LIMIT-006" || code == "OMX-LIMIT-005" || code == "OMX-COMP-001",
+            "expected limit diagnostic, got {code} for {}",
+            &src[..60.min(src.len())]
+        );
+    }
+    // Within-limit deep programs must still compile and run.
+    assert_eq!(
+        ok(&format!("fn main(){{print({}true);}}", "!".repeat(96))),
+        vec!["true".to_string()]
+    );
+    assert_eq!(
+        ok(&format!(
+            "fn f(x:Int)->Int{{return x;}} fn main(){{print({}1{});}}",
+            "f(".repeat(90),
+            ")".repeat(90)
+        )),
+        vec!["1".to_string()]
+    );
+    assert_eq!(
+        ok(&format!(
+            "fn main(){{{}print(1);{}}}",
+            "if true{".repeat(90),
+            "}".repeat(90)
+        )),
+        vec!["1".to_string()]
+    );
+    assert_eq!(
+        ok(&("fn main(){".to_string() + &"if false{print(0);}else ".repeat(90) + "{print(1);}}")),
+        vec!["1".to_string()]
+    );
 }

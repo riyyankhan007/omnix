@@ -1,0 +1,7 @@
+// G4: 4 (push through b visible in a). Value semantics: 3. SILENT change.
+fn main() {
+    var a: ListInt = [1, 2, 3];
+    var b = a;
+    push_int(b, 4);
+    print(len(a));
+}

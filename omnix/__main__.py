@@ -59,6 +59,14 @@ def main(argv=None):
                    help="machine-readable diagnostics/result (AGENT-03)")
     p.add_argument("--max-source-bytes", type=_positive_int, default=None)
     p.add_argument("--max-ast-depth", type=_positive_int, default=None)
+    prog_args = []
+    if argv is None:
+        import sys as _sys
+        argv = _sys.argv[1:]
+    if "--" in argv:
+        idx = argv.index("--")
+        prog_args = argv[idx+1:]
+        argv = argv[:idx]
     a = p.parse_args(argv)
     kwargs = {}
     if a.max_source_bytes is not None:
@@ -82,7 +90,7 @@ def main(argv=None):
             else:
                 print("OK")
         else:
-            run(raw, steps=a.steps, limits=limits)
+            run(raw, steps=a.steps, limits=limits, args=prog_args)
     except OmnixError as e:
         if a.json:
             print(e.diagnostic.to_json(), file=sys.stderr)

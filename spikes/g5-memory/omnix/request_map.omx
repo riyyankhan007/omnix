@@ -1,0 +1,36 @@
+// G5 spike workload (Omnix-only baseline, no matched C tier: a hand
+// hash map in tiers.c would measure the spike author's hash map, not a
+// memory tier): 10,000 requests, each builds a 100-entry map and reads
+// every entry back.
+fn handle(seed: Int) -> Int {
+    var table = map_string_int();
+    var j = 0;
+    while j < 100 {
+        map_put(table, int_to_string(j), seed + j);
+        j = j + 1;
+    }
+    var s = 0;
+    var k = 0;
+    while k < 100 {
+        match map_get(table, int_to_string(k)) {
+            Some(v) => {
+                s = s + v;
+            }
+            None => {
+                s = s - 1;
+            }
+        }
+        k = k + 1;
+    }
+    return s;
+}
+
+fn main() {
+    var total = 0;
+    var i = 0;
+    while i < 10000 {
+        total = total + handle(i);
+        i = i + 1;
+    }
+    print(total);
+}

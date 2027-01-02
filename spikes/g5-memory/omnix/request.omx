@@ -1,0 +1,26 @@
+// G5 spike workload: 20,000 requests, each builds a 200-element list
+// by push, sums it, and lets it die at the common death point (return).
+// Matched in tiers.c (request).
+fn handle(seed: Int) -> Int {
+    var xs: ListInt = [];
+    var j = 0;
+    while j < 200 {
+        push_int(xs, seed + j);
+        j = j + 1;
+    }
+    var s = 0;
+    for x in xs {
+        s = s + x;
+    }
+    return s;
+}
+
+fn main() {
+    var total = 0;
+    var i = 0;
+    while i < 20000 {
+        total = total + handle(i);
+        i = i + 1;
+    }
+    print(total);
+}

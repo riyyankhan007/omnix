@@ -1,0 +1,16 @@
+// G5 spike workload: 500,000 short strings built by concatenation
+// ("item-<i>-payload", 3 allocations in G4: int_to_string + 2 concats),
+// only the length escapes. Matched in tiers.c (string_churn), which
+// mirrors the 3-step construction per tier.
+fn main() {
+    var total = 0;
+    var i = 0;
+    while i < 500000 {
+        var a = int_to_string(i);
+        var b = "item-" + a;
+        var c = b + "-payload";
+        total = total + string_len(c);
+        i = i + 1;
+    }
+    print(total);
+}

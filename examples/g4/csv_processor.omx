@@ -1,0 +1,115 @@
+// csv_processor.omx -- write a CSV file, read it back, and total it.
+//
+// Demonstrates: write_file/read_file with match on ResultInt/ResultString,
+// string_split on lines and fields, string_to_int with match on
+// ResultInt, string_contains, and skipping a header row with continue.
+// Uses the fixed filename "g4_csv_processor.csv" in the working directory.
+
+fn process(csv_text: String) {
+    let lines = string_split(csv_text, "\n");
+    print("Lines read (including header):");
+    print(len(lines));
+
+    var rows = 0;
+    var grand_total = 0;
+    var largest_name = "";
+    var largest_amount = 0;
+
+    for line in lines {
+        if string_contains(line, "name,amount") {
+            continue;
+        }
+        if string_len(line) == 0 {
+            continue;
+        }
+        let fields = string_split(line, ",");
+        if len(fields) != 2 {
+            print("Skipping malformed row:");
+            print(line);
+            continue;
+        }
+        let name = fields[0];
+        match string_to_int(fields[1]) {
+            Ok(amount) => {
+                var parts: ListString = [];
+                push_string(parts, name);
+                push_string(parts, "amount");
+                push_string(parts, int_to_string(amount));
+                print(string_join(parts, " "));
+                rows = rows + 1;
+                grand_total = grand_total + amount;
+                if amount > largest_amount {
+                    largest_amount = amount;
+                    largest_name = name;
+                }
+            }
+            Err(message) => {
+                print("Bad amount in row:");
+                print(line);
+                print(message);
+            }
+        }
+    }
+
+    print("Data rows processed:");
+    print(rows);
+    print("Grand total:");
+    print(grand_total);
+    print("Largest row:");
+    print(largest_name);
+    print(largest_amount);
+    if rows > 0 {
+        print("Average amount:");
+        print(to_float(grand_total) / to_float(rows));
+    }
+}
+
+fn main() {
+    print("=== CSV Processor ===");
+
+    let path = "g4_csv_processor.csv";
+    var rows: ListString = [];
+    push_string(rows, "name,amount");
+    push_string(rows, "apples,120");
+    push_string(rows, "bananas,85");
+    push_string(rows, "cherries,240");
+    push_string(rows, "dates,60");
+    let csv_text = string_join(rows, "\n");
+
+    match write_file(path, csv_text) {
+        Ok(bytes_written) => {
+            print("Wrote file:");
+            print(path);
+            print("Bytes written:");
+            print(bytes_written);
+        }
+        Err(message) => {
+            print("Could not write CSV file:");
+            print(message);
+        }
+    }
+
+    match read_file(path) {
+        Ok(contents) => {
+            print("Read back contents:");
+            print(contents);
+            process(contents);
+        }
+        Err(message) => {
+            print("Could not read CSV file:");
+            print(message);
+        }
+    }
+
+    // A missing file is a handled Err, not a crash.
+    match read_file("g4_no_such_file.csv") {
+        Ok(contents) => {
+            print("Unexpectedly read a missing file:");
+            print(contents);
+        }
+        Err(message) => {
+            print("Missing file handled as Err:");
+            print(message);
+        }
+    }
+}

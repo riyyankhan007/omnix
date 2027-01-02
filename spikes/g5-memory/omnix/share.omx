@@ -1,0 +1,20 @@
+// G5 spike workload: 5,000,000 alias copies of one list + read through
+// a function call. G4 aliasing makes this a bare pointer copy; this is
+// the workload where GC/aliasing wins and RC/COW pays. Matched in
+// tiers.c (share): gc = pointer copy, rc/arc = retain+release,
+// clone = deep copy per share.
+fn peek(xs: ListInt) -> Int {
+    return xs[0] + len(xs);
+}
+
+fn main() {
+    var a: ListInt = [7, 1, 2, 3];
+    var total = 0;
+    var i = 0;
+    while i < 5000000 {
+        var b = a;
+        total = total + peek(b);
+        i = i + 1;
+    }
+    print(total);
+}

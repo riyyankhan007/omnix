@@ -7,6 +7,8 @@
 
 ## 0. Authority, terminology and current state
 
+> Gate numbering update (30 Dec 2026): planning gates are now G1-G12 in `docs/ROADMAP.md` (G5 ownership/GC-optional, G6 assurance, G7 concurrency, G8 interop, G9 tooling, G10 self-hosting, G11 hardening, G12 ecosystem). Original G1-G7 text below is preserved history; ROADMAP wins for planning. No requirement is weakened by renumbering.
+
 - This document is the implementation backlog and acceptance contract. The existing constitution governs principles; the published versioned language reference governs already released semantics. If any conflict exists, preserve released behavior until an approved ADR (architecture decision record) documents the change and migration.
 - MUST / SHALL = mandatory for the specified milestone; SHOULD = preferred unless an ADR explains a deviation; MAY = optional. Every requirement is assigned an ID and a delivery gate.
 - Gates: G1 = reference baseline hardening; G2 = Rust frontend and IR; G3 = native MVP; G4 = ownership and core types; G5 = modules, tooling, interoperability and concurrency; G6 = AI assurance and ecosystem hardening; G7 = production 1.0; R = experimental research, not a 1.0 promise. AI assurance starts at G1, not G6.

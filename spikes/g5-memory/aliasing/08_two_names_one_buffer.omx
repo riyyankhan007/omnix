@@ -1,0 +1,23 @@
+// The stress_bounded.omx pattern (examples/g4/stress_bounded.omx):
+// push through the alias, pop through the original, overwrite through
+// the alias, read through the original. G4 prints 7, 5, 32.
+// Value semantics: pop sees the un-pushed list and the cell read is
+// the old value: prints 0, 0, 31. SILENT change in
+// a program whose checksum is an externally verified contract.
+fn main() {
+    var shared: ListInt = [];
+    var i = 0;
+    while i < 32 {
+        push_int(shared, 0);
+        i = i + 1;
+    }
+    let alias = shared;
+    push_int(alias, 7);
+    match pop_int(shared) {
+        Some(v) => { print(v); }
+        None => { print(-1); }
+    }
+    alias[0] = 5;
+    print(shared[0]);
+    print(len(shared));
+}

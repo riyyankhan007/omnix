@@ -1,3 +1,8 @@
+# Proposed .github/workflows/ci.yml — upload via founder Chrome
+# (GitHub integration lacks Workflows permission; connector pushes 403).
+# Changes vs current: Rust job on all platforms, dedupe triggers
+# (push to main + PR only), concurrency cancel superseded, fail-fast
+# false so one platform failure does not cancel queued macOS jobs.
 name: Conformance
 on:
   push:
@@ -44,3 +49,4 @@ jobs:
       - run: cargo build --workspace
       - run: python scripts/differential.py
       - run: python scripts/differential_native.py
+      - run: python scripts/differential_g4.py

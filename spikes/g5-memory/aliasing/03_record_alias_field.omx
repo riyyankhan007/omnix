@@ -1,0 +1,8 @@
+// G4: 42. Value semantics: 1. SILENT change.
+struct Counter { n: Int }
+fn main() {
+    var c = Counter { n: 1 };
+    var d = c;
+    d.n = 42;
+    print(c.n);
+}

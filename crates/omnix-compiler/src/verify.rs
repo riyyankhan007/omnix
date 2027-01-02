@@ -38,6 +38,95 @@ pub fn verify(p: &MirProgram) -> Result<()> {
     if p.functions.len() > 10_000 {
         return Err(err("function count exceeds IR limit", Span::default()));
     }
+    // M-1: a type is well-formed in this program iff Record/Enum ids
+    // are in range and fixed arrays have positive length. Applied to
+    // declarations, every local, and every function result.
+    let ty_ok = |t: Ty| match t {
+        Ty::Record(id) => (id as usize) < p.structs.len(),
+        Ty::Enum(id) => (id as usize) < p.enums.len(),
+        Ty::ArrayInt(0) | Ty::ArrayString(0) => false,
+        _ => true,
+    };
+    // Declaration validation for hand-built/deserialized MIR (mirrors
+    // HIR source checks): duplicate names/fields/variants, arity caps,
+    // Unit fields/payloads, out-of-range Record/Enum ids, and direct
+    // or indirect self-referential declarations (print recursion).
+    {
+        if p.structs.len() + p.enums.len() > 1_000 {
+            return Err(err(
+                "type declaration count exceeds IR limit",
+                Span::default(),
+            ));
+        }
+        let mut names = HashSet::new();
+        for d in &p.structs {
+            if d.name.is_empty() || !names.insert(d.name.as_str()) {
+                return Err(err("duplicate or empty type declaration", d.span));
+            }
+            if d.fields.is_empty() || d.fields.len() > 64 {
+                return Err(err("record must have 1..=64 fields", d.span));
+            }
+            let mut seen = HashSet::new();
+            for (f, ty, span) in &d.fields {
+                if !seen.insert(f.as_str()) || *ty == Ty::Unit || !ty_ok(*ty) {
+                    return Err(err("invalid record field declaration", *span));
+                }
+            }
+        }
+        for d in &p.enums {
+            if d.name.is_empty() || !names.insert(d.name.as_str()) {
+                return Err(err("duplicate or empty type declaration", d.span));
+            }
+            if d.variants.is_empty() || d.variants.len() > 256 {
+                return Err(err("enum must have 1..=256 variants", d.span));
+            }
+            let mut seen = HashSet::new();
+            for (v, payload, span) in &d.variants {
+                if !seen.insert(v.as_str())
+                    || *payload == Some(Ty::Unit)
+                    || payload.map(|t| !ty_ok(t)).unwrap_or(false)
+                {
+                    return Err(err("invalid enum variant declaration", *span));
+                }
+            }
+        }
+        // Cycle check over declaration graph (records + enum payloads).
+        let n = p.structs.len() + p.enums.len();
+        let edges = |i: usize| -> Vec<usize> {
+            let tys: Vec<Ty> = if i < p.structs.len() {
+                p.structs[i].fields.iter().map(|f| f.1).collect()
+            } else {
+                p.enums[i - p.structs.len()]
+                    .variants
+                    .iter()
+                    .filter_map(|v| v.1)
+                    .collect()
+            };
+            tys.iter()
+                .filter_map(|t| match t {
+                    Ty::Record(id) => Some(*id as usize),
+                    Ty::Enum(id) => Some(p.structs.len() + *id as usize),
+                    _ => None,
+                })
+                .collect()
+        };
+        let mut state = vec![0u8; n]; // 0 unvisited 1 in-stack 2 done
+        fn dfs(i: usize, state: &mut [u8], edges: &dyn Fn(usize) -> Vec<usize>) -> bool {
+            state[i] = 1;
+            for j in edges(i) {
+                if state[j] == 1 || (state[j] == 0 && dfs(j, state, edges)) {
+                    return true;
+                }
+            }
+            state[i] = 2;
+            false
+        }
+        for i in 0..n {
+            if state[i] == 0 && dfs(i, &mut state, &edges) {
+                return Err(err("self-referential type declaration", Span::default()));
+            }
+        }
+    }
     // Entry point: exactly fn main() -> Unit (frozen 0.1 semantics).
     let main = p
         .functions
@@ -48,10 +137,47 @@ pub fn verify(p: &MirProgram) -> Result<()> {
         return Err(err("main must have signature fn main() -> Unit", main.span));
     }
     for f in &p.functions {
-        if f.name.is_empty() || f.name == "print" {
+        // M-3: function names must be source identifiers (not keywords)
+        // and must not collide with print or any static/dynamic builtin.
+        let ident = !f.name.is_empty()
+            && f.name
+                .bytes()
+                .next()
+                .map(|b| b.is_ascii_alphabetic() || b == b'_')
+                .unwrap_or(false)
+            && f.name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            && !matches!(
+                f.name.as_str(),
+                "fn" | "let"
+                    | "var"
+                    | "if"
+                    | "else"
+                    | "while"
+                    | "return"
+                    | "true"
+                    | "false"
+                    | "struct"
+                    | "enum"
+                    | "match"
+                    | "for"
+                    | "in"
+                    | "break"
+                    | "continue"
+            );
+        if !ident || crate::builtins::is_reserved_name(&f.name) {
             return Err(err(format!("invalid function name {}", f.name), f.span));
         }
-        if f.effects.iter().any(|e| *e != "output") {
+        if !ty_ok(f.result) {
+            return Err(err("invalid function result type", f.span));
+        }
+        if f.effects.iter().any(|e| {
+            !matches!(
+                *e,
+                "output" | "input" | "filesystem" | "environment" | "allocation" | "mutation"
+            )
+        }) {
             return Err(err("unknown effect in summary", f.span));
         }
         if f.locals.len() > 1_000_000 || f.blocks.len() > 1_000_000 {
@@ -75,6 +201,56 @@ pub fn verify(p: &MirProgram) -> Result<()> {
             }
             if l.mutable || l.temp {
                 return Err(err("param local marked mutable/temp", f.span));
+            }
+        }
+        for c in &f.contracts {
+            if !matches!(c.kind, "requires" | "ensures")
+                || c.ty != Ty::Bool
+                || c.enforcement != "runtime-checked"
+                || c.expr.is_empty()
+            {
+                return Err(err("invalid contract obligation in IR", c.span));
+            }
+            // P0-2 coupling: contract metadata must not outlive its
+            // enforcement. `requires` assert must be in the entry
+            // block; `ensures` assert must be in EVERY Return block
+            // (parser clones it per return incl. unit fallthrough),
+            // so stripping one return's check, or moving it into a
+            // dead/single branch, is rejected. Residual: inverted
+            // condition at same span needs typed ContractCheck (IR v3).
+            let has_assert = |b: &crate::mir::Block| {
+                b.instrs.iter().any(|i| {
+                    matches!(&i.kind, InstrKind::Builtin { name, .. } if name == "assert")
+                        && i.span.line == c.span.line
+                        && i.span.column == c.span.column
+                        && i.span.byte_offset == c.span.byte_offset
+                })
+            };
+            let enforced = if c.kind == "requires" {
+                f.blocks.first().is_some_and(has_assert)
+            } else {
+                let mut returns = 0usize;
+                let mut ok = true;
+                for b in &f.blocks {
+                    if matches!(b.term, Some(Terminator::Return(_))) {
+                        returns += 1;
+                        if !has_assert(b) {
+                            ok = false;
+                        }
+                    }
+                }
+                ok && returns > 0
+            };
+            if !enforced {
+                return Err(err(
+                    "contract obligation without runtime enforcement in IR",
+                    c.span,
+                ));
+            }
+        }
+        for l in &f.locals {
+            if !ty_ok(l.ty) {
+                return Err(err("invalid local type", f.span));
             }
         }
         for (i, l) in f.locals.iter().enumerate() {
@@ -129,6 +305,29 @@ fn verify_fn(
             reachable[b] = true;
             if let Some(t) = &f.blocks[b].term {
                 stack.extend(successors(t));
+            }
+        }
+    }
+    // B4: terminator targets validated in ALL blocks, reachable or not;
+    // malformed unreachable CFG must not reach codegen/interp.
+    for b in &f.blocks {
+        if let Some(t) = &b.term {
+            for s in successors(t) {
+                if s >= n {
+                    return Err(err("block target out of range", b.span));
+                }
+            }
+            if let Terminator::Branch { cond, .. } = t {
+                match f.locals.get(*cond) {
+                    Some(l) if l.ty == Ty::Bool => {}
+                    _ => return Err(err("branch condition not Bool local", b.span)),
+                }
+            }
+            if let Terminator::Return(Some(v)) = t {
+                match f.locals.get(*v) {
+                    Some(l) if l.ty == f.result => {}
+                    _ => return Err(err("return local type mismatch", b.span)),
+                }
             }
         }
     }
@@ -293,6 +492,21 @@ fn verify_fn(
     let check_use = |id: usize, bi: usize, ii: usize, span: Span| -> Result<()> {
         ty_of(id, span)?;
         if !reachable[bi] {
+            // B4: unreachable blocks get no dominance free pass. A use
+            // there must be a param or defined earlier in the same block;
+            // otherwise malformed MIR could reach codegen with an
+            // undefined local.
+            let ok = f.params.contains(&id)
+                || defs
+                    .get(&id)
+                    .map(|ds| ds.iter().any(|(db, di)| *db == bi && *di < ii))
+                    .unwrap_or(false);
+            if !ok {
+                return Err(err(
+                    format!("use of undefined local %{id} in unreachable block"),
+                    span,
+                ));
+            }
             return Ok(());
         }
         let ds = defs
@@ -317,7 +531,22 @@ fn verify_fn(
                 None => None,
             };
             let instr_ty: Option<Ty> = match &ins.kind {
-                InstrKind::Const(v) => Some(v.ty()),
+                InstrKind::Const(v) => {
+                    // B3: heap constants alias across executions in interp
+                    // and are rejected by codegen; verifier is the barrier.
+                    if !matches!(
+                        v,
+                        crate::syntax::Value::Int(_)
+                            | crate::syntax::Value::UInt(_)
+                            | crate::syntax::Value::Float(_)
+                            | crate::syntax::Value::Bool(_)
+                            | crate::syntax::Value::String(_)
+                            | crate::syntax::Value::Unit
+                    ) {
+                        return Err(err("heap constant in MIR", ins.span));
+                    }
+                    Some(v.ty())
+                }
                 InstrKind::Copy(src) => {
                     check_use(*src, bi, ii, ins.span)?;
                     Some(ty_of(*src, ins.span)?)
@@ -325,10 +554,16 @@ fn verify_fn(
                 InstrKind::Unary { op, expr } => {
                     check_use(*expr, bi, ii, ins.span)?;
                     let t = ty_of(*expr, ins.span)?;
-                    let want = match *op {
-                        "!" => Ty::Bool,
-                        "-" => Ty::Int,
-                        _ => return Err(err(format!("unknown unary op {op}"), ins.span)),
+                    let want = match (*op, t) {
+                        ("!", Ty::Bool) => Ty::Bool,
+                        ("-", Ty::Int) => Ty::Int,
+                        ("-", Ty::Float) => Ty::Float,
+                        _ => {
+                            return Err(err(
+                                format!("unknown unary op {op} for {}", t.name()),
+                                ins.span,
+                            ))
+                        }
                     };
                     if t != want {
                         return Err(err("unary operand type mismatch", ins.span));
@@ -350,23 +585,26 @@ fn verify_fn(
                             Ty::Bool
                         }
                         "==" | "!=" => {
-                            if l == Ty::Unit {
-                                return Err(err("Unit compared", ins.span));
+                            if !matches!(l, Ty::Int | Ty::UInt | Ty::Float | Ty::Bool | Ty::String)
+                            {
+                                return Err(err("equality operand type unsupported", ins.span));
                             }
                             Ty::Bool
                         }
                         "+" if l == Ty::String => Ty::String,
                         "<" | ">" | "<=" | ">=" => {
-                            if l != Ty::Int {
-                                return Err(err("comparison operand not Int", ins.span));
+                            if !matches!(l, Ty::Int | Ty::UInt | Ty::Float | Ty::String) {
+                                return Err(err("comparison operand type unsupported", ins.span));
                             }
                             Ty::Bool
                         }
                         "+" | "-" | "*" | "/" | "%" => {
-                            if l != Ty::Int {
-                                return Err(err("arithmetic operand not Int", ins.span));
+                            if !matches!(l, Ty::Int | Ty::UInt | Ty::Float)
+                                || (*op == "%" && l == Ty::Float)
+                            {
+                                return Err(err("arithmetic operand type unsupported", ins.span));
                             }
-                            Ty::Int
+                            l
                         }
                         _ => return Err(err(format!("unknown binary op {op}"), ins.span)),
                     })
@@ -389,7 +627,57 @@ fn verify_fn(
                     if eff.contains("output") {
                         has_output = true;
                     }
+                    // B5: effects are transitive through calls.
+                    for e in eff.iter() {
+                        if !f.effects.contains(e) {
+                            return Err(err(
+                                format!(
+                                    "function has {e} effect (via call to {name}) not in summary"
+                                ),
+                                ins.span,
+                            ));
+                        }
+                    }
                     Some(*result)
+                }
+                InstrKind::Builtin { name, args } => {
+                    for a in args {
+                        check_use(*a, bi, ii, ins.span)?;
+                    }
+                    let (params, result, effect) = if let Some(spec) = crate::builtins::lookup(name)
+                    {
+                        (spec.params.to_vec(), spec.result, spec.effect)
+                    } else if let Some(d) =
+                        crate::builtins::dynamic_signature(name, &p.structs, &p.enums)
+                    {
+                        d
+                    } else {
+                        return Err(err(format!("unknown builtin {name}"), ins.span));
+                    };
+                    if args.len() != params.len()
+                        || args.iter().zip(&params).any(|(a, t)| {
+                            // B2-2: shared predicate (exact, or Array
+                            // where List is expected for read-only
+                            // builtins only).
+                            !ty_of(*a, ins.span)
+                                .map(|at| crate::builtins::arg_compatible(name, at, *t))
+                                .unwrap_or(false)
+                        })
+                    {
+                        return Err(err(
+                            format!("builtin argument mismatch for {name}"),
+                            ins.span,
+                        ));
+                    }
+                    if let Some(e) = effect {
+                        if !f.effects.contains(e) {
+                            return Err(err(
+                                format!("function has {e} effect not in summary"),
+                                ins.span,
+                            ));
+                        }
+                    }
+                    Some(result)
                 }
                 InstrKind::Print(a) => {
                     check_use(*a, bi, ii, ins.span)?;
@@ -400,6 +688,12 @@ fn verify_fn(
                     None
                 }
             };
+            // B2-1: dest type must match the instruction type exactly.
+            // In particular an Array<T,N> dest is produced only by an
+            // exact-type instruction (array_from_list_*_N conversion,
+            // field_get/enum_payload/call returning Array<T,N>, or Copy
+            // from Array<T,N>); a List value is never retyped as Array
+            // or vice versa.
             match (dest_ty, instr_ty) {
                 (Some(d), Some(t)) if d != t => return Err(err("dest type mismatch", ins.span)),
                 (None, Some(_)) => return Err(err("value instruction without dest", ins.span)),

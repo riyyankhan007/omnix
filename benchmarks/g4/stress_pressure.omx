@@ -1,0 +1,71 @@
+// Collection-pressure stress: a 300k-entry map stays live for the
+// whole run while each round churns garbage strings, a temp list and
+// a temp map, forcing repeated collections over a large live set.
+// Spot-checks read the live map every round. Arg = rounds.
+// Checksum formula mirrored in stress_recovery.py.
+fn main() {
+    var rounds = 10;
+    if arg_count() > 0 {
+        match arg(0) {
+            Some(text) => {
+                match string_to_int(text) {
+                    Ok(v) => {
+                        rounds = v;
+                    }
+                    Err(e) => {
+                        rounds = 0;
+                    }
+                }
+            }
+            None => {
+                rounds = 0;
+            }
+        }
+    }
+    var m = map_string_int();
+    for i in range(0, 300000) {
+        map_put(m, "key-" + int_to_string(i), i);
+    }
+    var checksum = 0;
+    var r = 0;
+    while r < rounds {
+        var churn = 0;
+        var i = 0;
+        while i < 100000 {
+            let s = "pressure-" + int_to_string((i + r) % 10000) + "-garbage";
+            churn = churn + string_len(s) % 11;
+            i = i + 1;
+        }
+        var tmp: ListInt = [];
+        for j in range(0, 50000) {
+            push_int(tmp, (j * 3 + r) % 997);
+        }
+        var tm = map_string_int();
+        for j in range(0, 10000) {
+            map_put(tm, "t" + int_to_string(j), j + r);
+        }
+        var spot = 0;
+        for j in range(0, 100) {
+            let idx = (r * 100 + j * 2999) % 300000;
+            match map_get(m, "key-" + int_to_string(idx)) {
+                Some(v) => {
+                    spot = spot + v;
+                }
+                None => {
+                    spot = spot - 999999;
+                }
+            }
+        }
+        var tsum = 0;
+        for x in tmp {
+            tsum = tsum + x;
+        }
+        checksum = (checksum * 31 + churn + spot % 1000000007
+            + tsum % 1000000007 + len(m) + len(tmp) + len(tm)) % 1000000007;
+        r = r + 1;
+    }
+    print("stress_pressure");
+    print("rounds=" + int_to_string(rounds));
+    print("checksum=" + int_to_string(checksum));
+    print("live_map_len=" + int_to_string(len(m)));
+}

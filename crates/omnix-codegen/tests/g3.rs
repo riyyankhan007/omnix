@@ -80,3 +80,52 @@ fn windows_object_emission() {
     let obj = compile_object(&mir, &opts).expect("linux object");
     assert_eq!(&obj[0..4], b"\x7fELF");
 }
+
+#[test]
+fn native_array_conversion_and_fields() {
+    // B2: array literal conversion, record/enum Array fields,
+    // for-over-array, read-only aliases, literal call argument.
+    let src = "struct S{a:Array<Int,2>} enum E{Wrap(Array<String,2>),Empty} \
+        fn sum(a:Array<Int,3>)->Int{var t=0;for x in a{t=t+x;}return t;} \
+        fn main(){var s=S{a:[1,2]};s.a=[3,4];print(s.a[1]);print(len(s.a)); \
+        print(sum([1,2,3])); \
+        let e=E.Wrap([\"x\",\"y\"]); \
+        match e{Wrap(a)=>{print(str_join(a,\"-\"));}Empty=>{print(0);}}}";
+    let (ok, stdout, stderr) = build_and_run(src, "array");
+    assert!(ok, "stderr: {stderr}");
+    assert_eq!(stdout, "4\n2\n6\nx-y\n");
+}
+
+#[test]
+fn native_array_conversion_wrong_length_traps() {
+    // Hand-mutated MIR: one push removed, conversion must trap
+    // OMX-RUNTIME-003 in native code, not read out of bounds.
+    use omnix_compiler::mir::InstrKind;
+    let (_, mut mir) = compile(
+        "fn main(){let a: Array<Int,2> = [1,2];print(a[0]);}",
+        &Limits::default(),
+    )
+    .unwrap();
+    for b in &mut mir.functions[0].blocks {
+        if let Some(pos) = b
+            .instrs
+            .iter()
+            .position(|i| matches!(&i.kind, InstrKind::Builtin { name, .. } if name == "push_int"))
+        {
+            b.instrs.remove(pos);
+            break;
+        }
+    }
+    let dir = std::env::temp_dir().join(format!("omnix-g3-test-{}-arraytrap", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let out: PathBuf = dir.join(if cfg!(windows) { "prog.exe" } else { "prog" });
+    build_executable(&mir, &out, &BuildOptions::default()).expect("build executable");
+    let r = Command::new(&out).output().expect("run");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(!r.status.success());
+    assert!(
+        String::from_utf8_lossy(&r.stderr).contains("OMX-RUNTIME-003"),
+        "stderr: {}",
+        String::from_utf8_lossy(&r.stderr)
+    );
+}

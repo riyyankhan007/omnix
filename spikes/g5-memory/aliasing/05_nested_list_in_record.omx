@@ -1,0 +1,10 @@
+// G4: 3 (record alias shares the list field too; deep aliasing).
+// Value semantics with COW: 2. SILENT change, and the hardest to spot
+// in review because the mutation is two hops from the aliasing line.
+struct Bag { xs: ListInt, n: Int }
+fn main() {
+    var bag = Bag { xs: [1, 2], n: 0 };
+    var bag2 = bag;
+    push_int(bag2.xs, 3);
+    print(len(bag.xs));
+}
