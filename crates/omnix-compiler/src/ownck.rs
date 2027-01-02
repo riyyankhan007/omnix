@@ -74,6 +74,9 @@ fn check_fn(f: &MirFunction, modes: &BTreeMap<&str, &[Mode]>) -> Result<DropPlan
         }
     }
     entry[0] = Some(init);
+    // Opt-in fn (any take/inout param): named->named non-Copy assignment
+    // is a move. All-Borrow fns keep exact G4 aliasing semantics.
+    let opt_in = f.param_modes.iter().any(|m| *m != Mode::Borrow);
     // Locals aliased by non-Copy Copy (G4 GC aliasing): excluded from drop
     // plan, GC owns them. Only unaliased owners are drop-planned.
     let mut aliased: BTreeSet<usize> = BTreeSet::new();
@@ -84,8 +87,16 @@ fn check_fn(f: &MirFunction, modes: &BTreeMap<&str, &[Mode]>) -> Result<DropPlan
                     // Named->named copy aliases; named->temp is a use.
                     if let Some(d) = ins.dest {
                         if d < n && !f.locals[d].temp && !f.locals[src].temp {
-                            aliased.insert(src);
-                            aliased.insert(d);
+                            let src_borrowed = f
+                                .params
+                                .iter()
+                                .position(|&x| x == src)
+                                .and_then(|i| f.param_modes.get(i).copied())
+                                .is_some_and(|m| m != Mode::Take);
+                            if !(opt_in && !src_borrowed) {
+                                aliased.insert(src);
+                                aliased.insert(d);
+                            }
                         }
                     }
                 }
@@ -152,7 +163,20 @@ fn check_fn(f: &MirFunction, modes: &BTreeMap<&str, &[Mode]>) -> Result<DropPlan
             for ins in &block.instrs {
                 match &ins.kind {
                     InstrKind::Const(_) => {}
-                    InstrKind::Copy(s) => use_local(&st, *s, ins.span, &mut errors, &mut first_err),
+                    InstrKind::Copy(s) => {
+                        use_local(&st, *s, ins.span, &mut errors, &mut first_err);
+                        if opt_in
+                            && *s < n
+                            && !is_copy(f.locals[*s].ty)
+                            && !f.locals[*s].temp
+                            && !matches!(param_mode(*s), Some(Mode::Borrow) | Some(Mode::Inout))
+                            && ins
+                                .dest
+                                .is_some_and(|d| d < n && d != *s && !f.locals[d].temp)
+                        {
+                            st[*s] = St::Moved;
+                        }
+                    }
                     InstrKind::Binary { left, right, .. } => {
                         use_local(&st, *left, ins.span, &mut errors, &mut first_err);
                         use_local(&st, *right, ins.span, &mut errors, &mut first_err);

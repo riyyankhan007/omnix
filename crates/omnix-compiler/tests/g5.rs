@@ -120,3 +120,13 @@ fn inout_must_reinit() {
     let src = "fn eat(take xs: ListInt) -> Int { return len(xs); } fn hollow(inout xs: ListInt) -> Int { return eat(xs); } fn main(){ var a=[1]; print(hollow(a)); }";
     assert_eq!(err_code(src), "OMX-OWN-004");
 }
+
+#[test]
+fn assignment_move_in_opt_in_fn() {
+    // main is all-Borrow: G4 aliasing unchanged (compat corpus). Inside a
+    // take fn, var b = xs moves; using xs after is OMX-OWN-001.
+    let ok = "fn eat(take xs: ListInt) -> Int { var b=xs; return len(b); } fn main(){ var a=[1,2]; print(eat(a)); }";
+    assert_eq!(out(ok), vec!["2"]);
+    let bad = "fn eat(take xs: ListInt) -> Int { var b=xs; return len(b)+len(xs); } fn main(){ var a=[1]; print(eat(a)); }";
+    assert_eq!(err_code(bad), "OMX-OWN-001");
+}
