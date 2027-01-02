@@ -1034,29 +1034,29 @@ fn cache_integrity_ok(f: &Path) -> bool {
 }
 /// A cache file (object or digest sidecar) is trusted only if it is a
 /// regular non-symlink file with no group/other permission bits and
-/// the same owner uid as its parent (cache) directory.
+/// the same owner uid as its parent (cache) directory. On non-unix
+/// nothing is trusted: the cache is disabled there until an ACL
+/// check exists (see cache_base_from), so reuse must never happen.
 fn trusted_cache_file(f: &Path) -> bool {
-    match std::fs::symlink_metadata(f) {
-        Ok(m) => {
-            if m.file_type().is_symlink() || !m.is_file() || m.len() == 0 {
-                return false;
-            }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::{MetadataExt, PermissionsExt};
-                let parent_uid = f
-                    .parent()
-                    .and_then(|p| std::fs::metadata(p).ok())
-                    .map(|p| p.uid());
-                if m.permissions().mode() & 0o077 != 0
-                    || !parent_uid.map(|u| u == m.uid()).unwrap_or(false)
-                {
-                    return false;
-                }
-            }
-            true
+    #[cfg(not(unix))]
+    {
+        let _ = f;
+        false
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let Ok(m) = std::fs::symlink_metadata(f) else {
+            return false;
+        };
+        if m.file_type().is_symlink() || !m.is_file() || m.len() == 0 {
+            return false;
         }
-        Err(_) => false,
+        let parent_uid = f
+            .parent()
+            .and_then(|p| std::fs::metadata(p).ok())
+            .map(|p| p.uid());
+        m.permissions().mode() & 0o077 == 0 && parent_uid.map(|u| u == m.uid()).unwrap_or(false)
     }
 }
 /// Publish a freshly built runtime object into the cache: write the
