@@ -613,11 +613,29 @@ pub struct ContractObligation {
     pub ty: Ty,
     pub enforcement: &'static str,
 }
+/// G5 ownership mode for parameters. Borrow = G4 default (compatible).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Mode {
+    #[default]
+    Borrow,
+    Inout,
+    Take,
+}
+impl Mode {
+    pub fn rank(self) -> u8 {
+        match self {
+            Mode::Borrow => 0,
+            Mode::Inout => 1,
+            Mode::Take => 2,
+        }
+    }
+}
 #[derive(Clone, Debug)]
 pub struct Function {
     pub name: String,
     pub span: Span,
     pub params: Vec<(String, Ty, Span)>,
+    pub param_modes: Vec<Mode>,
     pub result: Ty,
     pub body: Vec<Stmt>,
     pub contracts: Vec<ContractObligation>,
@@ -1227,8 +1245,22 @@ impl Parser {
         let (name, span) = self.need_id()?;
         self.need_op("(")?;
         let mut params = Vec::new();
+        let mut param_modes = Vec::new();
         if self.peek().tok != Tok::Op(")") {
             loop {
+                // G5: optional take/inout mode before param name.
+                let mode = match &self.peek().tok {
+                    Tok::Id(s) if s == "take" => {
+                        self.take();
+                        Mode::Take
+                    }
+                    Tok::Id(s) if s == "inout" => {
+                        self.take();
+                        Mode::Inout
+                    }
+                    _ => Mode::Borrow,
+                };
+                param_modes.push(mode);
                 let (p, ps) = self.need_id()?;
                 self.need_op(":")?;
                 let ty = self.typ()?;
@@ -1310,6 +1342,7 @@ impl Parser {
             name,
             span,
             params,
+            param_modes,
             result,
             body,
             contracts,

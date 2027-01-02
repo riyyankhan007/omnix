@@ -10,6 +10,7 @@ pub mod hir;
 pub mod interp;
 pub mod ir_serde;
 pub mod mir;
+pub mod ownck;
 pub mod syntax;
 pub mod verify;
 
@@ -20,6 +21,7 @@ pub fn compile(source: &str, limits: &Limits) -> Result<(hir::HirProgram, mir::M
     let hir = hir::check(&prog)?;
     let mir = mir::lower(&hir);
     verify::verify(&mir)?;
+    ownck::verify_own(&mir)?;
     Ok((hir, mir))
 }
 pub fn compile_bytes(bytes: &[u8], limits: &Limits) -> Result<(hir::HirProgram, mir::MirProgram)> {
@@ -27,6 +29,7 @@ pub fn compile_bytes(bytes: &[u8], limits: &Limits) -> Result<(hir::HirProgram, 
     let hir = hir::check(&prog)?;
     let mir = mir::lower(&hir);
     verify::verify(&mir)?;
+    ownck::verify_own(&mir)?;
     Ok((hir, mir))
 }
 pub fn run(source: &str, limits: &Limits, steps: u64) -> Result<Vec<String>> {
@@ -49,6 +52,7 @@ pub fn compile_recovering(
     match hir::check(&prog).and_then(|h| {
         let m = mir::lower(&h);
         verify::verify(&m)?;
+        ownck::verify_own(&m)?;
         Ok((h, m))
     }) {
         Ok(v) => (Some(v), Vec::new()),
